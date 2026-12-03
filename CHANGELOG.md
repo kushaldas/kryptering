@@ -1,5 +1,41 @@
 # Changelog
 
+## 0.8.0 - [2026-12-03]
+
+### Added
+
+- Add `ML-DSA-65-ES384` and report exactly the five composite signature
+  algorithms selected by `draft-ietf-jose-pq-composite-sigs-07` through the
+  RustCrypto provider capability registry.
+- Add table-driven draft-07 metadata, message-representative, key encoding,
+  malformed DER, component-corruption, import, and generated-roundtrip tests.
+
+### Changed
+
+- **Breaking (composite ML-DSA):** replace draft-03 semantics with draft-07
+  and RFC 10073. ECDSA public components are X9.62 uncompressed points,
+  private components are the exact 51-byte P-256 or 64-byte P-384
+  `ECPrivateKey` form, and signatures are canonical variable-length DER
+  `Ecdsa-Sig-Value` values. Existing draft-03 ECDSA aggregate keys and
+  signatures are rejected and must be regenerated; retained JOSE algorithm
+  names do not identify the incompatible revision.
+- **Breaking (API):** remove `MlDsa65Ed25519` and `MlDsa87Ed448`, add
+  `MlDsa65Es384`, and replace `CompositeMlDsaVariant::signature_len()` with
+  `signature_len_bounds()` and `max_signature_len()`.
+- Keep `ML-DSA-44-Ed25519` wire compatible while testing it against the
+  draft-07 parameters. Pure ML-DSA remains unchanged and is identified as
+  RFC 9964 behavior rather than composite-draft behavior.
+
+### Security
+
+- Reject compressed, prefixless, off-curve, wrong-length, and draft-03 raw
+  ECDSA public keys. Reject private keys with absent or wrong named-curve
+  parameters, optional public-key fields, noncanonical DER, invalid scalars,
+  or trailing data.
+- Reject negative, zero-length, nonminimal, long-form, overlong, truncated,
+  and trailing ECDSA signature encodings before component verification. Both
+  ML-DSA and traditional signatures must verify for every aggregate.
+
 ## 0.7.1 - [2026-11-09]
 
 - Update compatible dependencies, including AWS-LC and post-quantum crates,

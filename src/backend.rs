@@ -989,6 +989,42 @@ mod tests {
         }));
     }
 
+    #[cfg(all(feature = "post-quantum", feature = "rustcrypto"))]
+    #[test]
+    fn capability_registry_reports_exactly_the_five_draft07_composites() {
+        use crate::algorithm::CompositeMlDsaVariant;
+
+        let capabilities = capabilities().expect("capability registry");
+        for variant in CompositeMlDsaVariant::ALL {
+            let key = KeyAlgorithm::CompositeMlDsa(variant);
+            let signature = SignatureAlgorithm::CompositeMlDsa(variant);
+            for operation in [
+                Operation::KeyImport(key),
+                Operation::KeyExport(key),
+                Operation::Sign(signature),
+                Operation::Verify(signature),
+            ] {
+                assert!(
+                    capabilities
+                        .iter()
+                        .any(|capability| capability.operation == operation),
+                    "missing capability {operation:?}"
+                );
+            }
+        }
+
+        let composite_signatures = capabilities
+            .iter()
+            .filter(|capability| {
+                matches!(
+                    capability.operation,
+                    Operation::Sign(SignatureAlgorithm::CompositeMlDsa(_))
+                )
+            })
+            .count();
+        assert_eq!(composite_signatures, CompositeMlDsaVariant::ALL.len());
+    }
+
     #[test]
     fn fips_policy_rejects_unapproved_signature_algorithms() {
         assert!(!operation_is_fips_approved(Operation::Sign(

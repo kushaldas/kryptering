@@ -411,13 +411,13 @@ impl SoftwareKey {
         }))
     }
 
-    /// Import an aggregate raw composite ML-DSA key.
+    /// Import an aggregate serialized composite ML-DSA key.
     ///
-    /// The public key is `ML-DSA public || traditional public`. When present,
-    /// the private key is `32-byte ML-DSA seed || traditional private`.
-    /// Component encodings and lengths are fixed by `variant`; DER encodings
-    /// are not accepted. The imported public key is checked against the
-    /// private key.
+    /// The public key is `ML-DSA public || traditional public`, and the
+    /// private key is `32-byte ML-DSA seed || traditional private`. ECDSA
+    /// components use the exact RFC 10073 X9.62 and `ECPrivateKey` encodings;
+    /// Ed25519 components remain raw bytes. The imported public key is checked
+    /// against the private key.
     ///
     /// Importers are responsible for the draft's key-origin rule: neither
     /// component may have been used independently or in another composite
@@ -498,7 +498,8 @@ impl SoftwareKey {
     }
 
     /// Return a neutral public component: SPKI DER for ordinary public-key
-    /// algorithms, raw X25519/DH values, or an aggregate raw composite key.
+    /// algorithms, raw X25519/DH values, or an aggregate serialized composite
+    /// key.
     pub fn public_component(&self) -> Result<Vec<u8>> {
         use rsa::pkcs8::EncodePublicKey;
         match self.inner() {
@@ -678,7 +679,7 @@ impl SoftwareKey {
         Ok(Zeroizing::new(bytes))
     }
 
-    /// Export the aggregate raw public key for a composite ML-DSA key.
+    /// Export the RFC 10073 aggregate public-key serialization.
     #[cfg(feature = "post-quantum")]
     pub fn export_composite_public(&self) -> Result<Vec<u8>> {
         require_supported(Operation::KeyExport(self.algorithm()))?;
@@ -688,7 +689,8 @@ impl SoftwareKey {
         }
     }
 
-    /// Export the aggregate raw private key into a zeroizing buffer.
+    /// Export the RFC 10073 aggregate private-key serialization into a
+    /// zeroizing buffer.
     #[cfg(feature = "post-quantum")]
     pub fn export_composite_private(&self) -> Result<Zeroizing<Vec<u8>>> {
         require_supported(Operation::KeyExport(self.algorithm()))?;

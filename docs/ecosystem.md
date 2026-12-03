@@ -24,7 +24,7 @@ internal hash implementations sharing digest 0.11, with no exchanged types.
 | Crate | Current | Latest | Reason held |
 |---|---|---|---|
 | `aes` | 0.9.2 | 0.9.4 | 0.9.3 and 0.9.4 require Rust 1.89; MSRV remains 1.88, enforced by resolver 3 |
-| `sha3` | 0.11.0 | 0.12.0 | 0.12 removed `EagerHash` and moved `Shake256` to `shake`; current HMAC/HKDF/DSA and composite prehash calls require the old API |
+| `sha3` | 0.11.0 | 0.12.0 | 0.12 removed `EagerHash`; current HMAC/HKDF/DSA and SLH-DSA consumers require the old API |
 
 `cargo outdated --depth 1` reports only these two rows after the update.
 The exact Ed448/X448 prerelease pins are still the latest published releases.
@@ -38,11 +38,10 @@ The exact Ed448/X448 prerelease pins are still the latest published releases.
 | `dsa 0.7.0` | `digest = 0.11`; signing uses eager hash cores |
 | `slh-dsa 0.2.0-rc.5` | `sha3 = 0.11` |
 | `ml-kem 0.3.4` | `sha3 = 0.12` internally |
-| Kryptering composite prehash | `sha3::Shake256` in `src/software/composite.rs` |
 
 Revisit the direct SHA-3 bump when these consumers support the new hash
-implementation and the composite prehash can migrate together. No probe
-was needed: the upstream type bounds and removed exports establish the blocker.
+implementation. No probe was needed: the upstream type bounds and removed
+exports establish the blocker.
 
 Deliberately removed: `rand` (replaced by `getrandom::SysRng` everywhere),
 `generic-array` (gone with digest 0.10), the unused provider-neutral
@@ -227,13 +226,13 @@ which were the two blockers (the former moved its internal `aes` to
 were all bumped together on 2026-07-01. See "Recently unblocked —
 cipher 0.5 wave" above for the blocker table and source fallout.
 
-## Composite-signature Ed448 dependency (2026-07-23)
+## Ed448 dependency (2026-07-23, updated 2026-12-03)
 
-`draft-ietf-jose-pq-composite-sigs-03` requires Ed448 for its
-ML-DSA-87-Ed448 combination. Kryptering pins
-`ed448-goldilocks =0.14.0-pre.15`, because that is still a pre-release and
-draft-vector behavior must not change through an implicit update. Only its
-`alloc` and `signing` features are enabled.
+Kryptering pins `ed448-goldilocks =0.14.0-pre.15`, because that is still a
+pre-release and signature behavior must not change through an implicit update.
+Draft-07 composite signatures no longer use Ed448; the dependency remains for
+the standalone Ed448 API and X448 support. Its `alloc`, `signing`, and `pkcs8`
+features are enabled.
 
 The crate uses `signature 3`, `rand_core 0.10` and `elliptic-curve 0.14`,
 which since the 2026-10-16 wave is the single trait line of the whole crate.

@@ -1,5 +1,5 @@
 //! Composite ML-DSA signatures from
-//! draft-ietf-jose-pq-composite-sigs-03.
+//! draft-ietf-jose-pq-composite-sigs-07 and RFC 10073.
 //!
 //! Component keys never become independently addressable `SoftwareKey`
 //! values. They are decoded inside an operation and dropped immediately,
@@ -14,12 +14,19 @@ use zeroize::Zeroizing;
 
 const COMPOSITE_SIGNATURE_PREFIX: &[u8] = b"CompositeAlgorithmSignatures2025";
 const ML_DSA_SEED_LEN: usize = 32;
+const P256_EC_PRIVATE_PREFIX: &[u8] = &[0x30, 0x31, 0x02, 0x01, 0x01, 0x04, 0x20];
+const P256_EC_PRIVATE_SUFFIX: &[u8] = &[
+    0xa0, 0x0a, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07,
+];
+const P384_EC_PRIVATE_PREFIX: &[u8] = &[0x30, 0x3e, 0x02, 0x01, 0x01, 0x04, 0x30];
+const P384_EC_PRIVATE_SUFFIX: &[u8] = &[0xa0, 0x07, 0x06, 0x05, 0x2b, 0x81, 0x04, 0x00, 0x22];
 
 /// Generate a fresh aggregate composite key.
 ///
 /// Both component keys are generated for this composite key alone. The
-/// returned public and private encodings are the raw concatenations required
-/// by draft-ietf-jose-pq-composite-sigs-03, not SPKI or PKCS#8 documents.
+/// returned public and private encodings are the aggregate serializations
+/// required by RFC 10073 and draft-ietf-jose-pq-composite-sigs-07, not SPKI
+/// or PKCS#8 documents.
 pub fn generate_composite_ml_dsa(variant: CompositeMlDsaVariant) -> Result<SoftwareKey> {
     let key_algorithm = KeyAlgorithm::CompositeMlDsa(variant);
     require_supported(Operation::KeyImport(key_algorithm))?;
@@ -27,24 +34,7 @@ pub fn generate_composite_ml_dsa(variant: CompositeMlDsaVariant) -> Result<Softw
     let mut ml_dsa_seed = Zeroizing::new(vec![0u8; ML_DSA_SEED_LEN]);
     fill_secret(&mut ml_dsa_seed)?;
 
-    let mut traditional_private = Zeroizing::new(vec![0u8; traditional_private_len(variant)]);
-    match variant {
-        CompositeMlDsaVariant::MlDsa44Es256 | CompositeMlDsaVariant::MlDsa65Es256 => loop {
-            fill_secret(&mut traditional_private)?;
-            if p256::ecdsa::SigningKey::from_slice(&traditional_private).is_ok() {
-                break;
-            }
-        },
-        CompositeMlDsaVariant::MlDsa87Es384 => loop {
-            fill_secret(&mut traditional_private)?;
-            if p384::ecdsa::SigningKey::from_slice(&traditional_private).is_ok() {
-                break;
-            }
-        },
-        CompositeMlDsaVariant::MlDsa44Ed25519
-        | CompositeMlDsaVariant::MlDsa65Ed25519
-        | CompositeMlDsaVariant::MlDsa87Ed448 => fill_secret(&mut traditional_private)?,
-    }
+    let traditional_private = generate_traditional_private(variant)?;
 
     let mut private = Zeroizing::new(Vec::with_capacity(variant.private_key_len()));
     private.extend_from_slice(&ml_dsa_seed);
@@ -60,12 +50,58 @@ pub fn generate_composite_ml_dsa(variant: CompositeMlDsaVariant) -> Result<Softw
     ))
 }
 
+fn generate_traditional_private(variant: CompositeMlDsaVariant) -> Result<Zeroizing<Vec<u8>>> {
+    match variant {
+        CompositeMlDsaVariant::MlDsa44Es256 | CompositeMlDsaVariant::MlDsa65Es256 => {
+            let mut scalar = Zeroizing::new(vec![0u8; 32]);
+            loop {
+                fill_secret(&mut scalar)?;
+                if p256::ecdsa::SigningKey::from_slice(&scalar).is_ok() {
+                    return Ok(encode_ec_private(
+                        &scalar,
+                        P256_EC_PRIVATE_PREFIX,
+                        P256_EC_PRIVATE_SUFFIX,
+                    ));
+                }
+            }
+        }
+        CompositeMlDsaVariant::MlDsa65Es384 | CompositeMlDsaVariant::MlDsa87Es384 => {
+            let mut scalar = Zeroizing::new(vec![0u8; 48]);
+            loop {
+                fill_secret(&mut scalar)?;
+                if p384::ecdsa::SigningKey::from_slice(&scalar).is_ok() {
+                    return Ok(encode_ec_private(
+                        &scalar,
+                        P384_EC_PRIVATE_PREFIX,
+                        P384_EC_PRIVATE_SUFFIX,
+                    ));
+                }
+            }
+        }
+        CompositeMlDsaVariant::MlDsa44Ed25519 => {
+            let mut private = Zeroizing::new(vec![0u8; 32]);
+            fill_secret(&mut private)?;
+            Ok(private)
+        }
+    }
+}
+
+fn encode_ec_private(scalar: &[u8], prefix: &[u8], suffix: &[u8]) -> Zeroizing<Vec<u8>> {
+    let mut encoded = Zeroizing::new(Vec::with_capacity(
+        prefix.len() + scalar.len() + suffix.len(),
+    ));
+    encoded.extend_from_slice(prefix);
+    encoded.extend_from_slice(scalar);
+    encoded.extend_from_slice(suffix);
+    encoded
+}
+
 fn fill_secret(output: &mut [u8]) -> Result<()> {
     getrandom::fill(output)
         .map_err(|error| Error::Crypto(format!("OS entropy draw failed: {error}")))
 }
 
-/// Validate aggregate raw key material during import.
+/// Validate aggregate RFC 10073 key material during import.
 pub(crate) fn validate_import(
     variant: CompositeMlDsaVariant,
     private: Option<&[u8]>,
@@ -127,18 +163,18 @@ fn validate_ml_dsa_public(variant: MlDsaVariant, public: &[u8]) -> Result<()> {
 fn validate_traditional_public(variant: CompositeMlDsaVariant, public: &[u8]) -> Result<()> {
     match variant {
         CompositeMlDsaVariant::MlDsa44Es256 | CompositeMlDsaVariant::MlDsa65Es256 => {
-            let encoded = uncompressed_sec1(public, 64)?;
-            p256::ecdsa::VerifyingKey::from_sec1_bytes(&encoded)
+            validate_uncompressed_point(public, 65, "P-256")?;
+            p256::ecdsa::VerifyingKey::from_sec1_bytes(public)
                 .map(|_| ())
                 .map_err(|error| Error::Key(format!("invalid P-256 public key: {error}")))
         }
-        CompositeMlDsaVariant::MlDsa87Es384 => {
-            let encoded = uncompressed_sec1(public, 96)?;
-            p384::ecdsa::VerifyingKey::from_sec1_bytes(&encoded)
+        CompositeMlDsaVariant::MlDsa65Es384 | CompositeMlDsaVariant::MlDsa87Es384 => {
+            validate_uncompressed_point(public, 97, "P-384")?;
+            p384::ecdsa::VerifyingKey::from_sec1_bytes(public)
                 .map(|_| ())
                 .map_err(|error| Error::Key(format!("invalid P-384 public key: {error}")))
         }
-        CompositeMlDsaVariant::MlDsa44Ed25519 | CompositeMlDsaVariant::MlDsa65Ed25519 => {
+        CompositeMlDsaVariant::MlDsa44Ed25519 => {
             let bytes: &[u8; 32] = public
                 .try_into()
                 .map_err(|_| Error::Key("Ed25519 public key must be 32 bytes".into()))?;
@@ -146,28 +182,22 @@ fn validate_traditional_public(variant: CompositeMlDsaVariant, public: &[u8]) ->
                 .map(|_| ())
                 .map_err(|error| Error::Key(format!("invalid Ed25519 public key: {error}")))
         }
-        CompositeMlDsaVariant::MlDsa87Ed448 => {
-            let bytes: &[u8; 57] = public
-                .try_into()
-                .map_err(|_| Error::Key("Ed448 public key must be 57 bytes".into()))?;
-            ed448_goldilocks::VerifyingKey::from_bytes(bytes)
-                .map(|_| ())
-                .map_err(|error| Error::Key(format!("invalid Ed448 public key: {error}")))
-        }
     }
 }
 
-fn uncompressed_sec1(raw: &[u8], expected_len: usize) -> Result<Vec<u8>> {
-    if raw.len() != expected_len {
+fn validate_uncompressed_point(point: &[u8], expected_len: usize, curve: &str) -> Result<()> {
+    if point.len() != expected_len {
         return Err(Error::Key(format!(
-            "raw ECDSA public key must be {expected_len} bytes, got {}",
-            raw.len()
+            "{curve} public key must be an {expected_len}-byte uncompressed point, got {} bytes",
+            point.len()
         )));
     }
-    let mut encoded = Vec::with_capacity(expected_len + 1);
-    encoded.push(0x04);
-    encoded.extend_from_slice(raw);
-    Ok(encoded)
+    if point.first() != Some(&0x04) {
+        return Err(Error::Key(format!(
+            "{curve} public key must use the 0x04 uncompressed-point prefix"
+        )));
+    }
+    Ok(())
 }
 
 fn derive_public(variant: CompositeMlDsaVariant, private: &[u8]) -> Result<Vec<u8>> {
@@ -209,16 +239,38 @@ fn derive_ml_dsa_public(variant: MlDsaVariant, seed: &[u8]) -> Result<Vec<u8>> {
 fn derive_traditional_public(variant: CompositeMlDsaVariant, private: &[u8]) -> Result<Vec<u8>> {
     match variant {
         CompositeMlDsaVariant::MlDsa44Es256 | CompositeMlDsaVariant::MlDsa65Es256 => {
-            let signing_key = p256::ecdsa::SigningKey::from_slice(private)
+            let scalar = decode_ec_private(
+                private,
+                P256_EC_PRIVATE_PREFIX,
+                P256_EC_PRIVATE_SUFFIX,
+                "P-256",
+                32,
+            )?;
+            let signing_key = p256::ecdsa::SigningKey::from_slice(scalar)
                 .map_err(|error| Error::Key(format!("invalid P-256 private key: {error}")))?;
-            Ok(signing_key.verifying_key().to_sec1_point(false).as_bytes()[1..].to_vec())
+            Ok(signing_key
+                .verifying_key()
+                .to_sec1_point(false)
+                .as_bytes()
+                .to_vec())
         }
-        CompositeMlDsaVariant::MlDsa87Es384 => {
-            let signing_key = p384::ecdsa::SigningKey::from_slice(private)
+        CompositeMlDsaVariant::MlDsa65Es384 | CompositeMlDsaVariant::MlDsa87Es384 => {
+            let scalar = decode_ec_private(
+                private,
+                P384_EC_PRIVATE_PREFIX,
+                P384_EC_PRIVATE_SUFFIX,
+                "P-384",
+                48,
+            )?;
+            let signing_key = p384::ecdsa::SigningKey::from_slice(scalar)
                 .map_err(|error| Error::Key(format!("invalid P-384 private key: {error}")))?;
-            Ok(signing_key.verifying_key().to_sec1_point(false).as_bytes()[1..].to_vec())
+            Ok(signing_key
+                .verifying_key()
+                .to_sec1_point(false)
+                .as_bytes()
+                .to_vec())
         }
-        CompositeMlDsaVariant::MlDsa44Ed25519 | CompositeMlDsaVariant::MlDsa65Ed25519 => {
+        CompositeMlDsaVariant::MlDsa44Ed25519 => {
             let bytes: &[u8; 32] = private
                 .try_into()
                 .map_err(|_| Error::Key("Ed25519 private key must be 32 bytes".into()))?;
@@ -227,12 +279,25 @@ fn derive_traditional_public(variant: CompositeMlDsaVariant, private: &[u8]) -> 
                 .to_bytes()
                 .to_vec())
         }
-        CompositeMlDsaVariant::MlDsa87Ed448 => {
-            let signing_key = ed448_goldilocks::SigningKey::try_from(private)
-                .map_err(|error| Error::Key(format!("invalid Ed448 private key: {error}")))?;
-            Ok(signing_key.verifying_key().to_bytes().to_vec())
-        }
     }
+}
+
+fn decode_ec_private<'a>(
+    encoded: &'a [u8],
+    prefix: &[u8],
+    suffix: &[u8],
+    curve: &str,
+    scalar_len: usize,
+) -> Result<&'a [u8]> {
+    if encoded.len() != prefix.len() + scalar_len + suffix.len()
+        || !encoded.starts_with(prefix)
+        || !encoded.ends_with(suffix)
+    {
+        return Err(Error::Key(format!(
+            "{curve} private key must use the exact RFC 10073 ECPrivateKey encoding"
+        )));
+    }
+    Ok(&encoded[prefix.len()..prefix.len() + scalar_len])
 }
 
 /// Sign using both components and return `ML-DSA signature || traditional
@@ -271,10 +336,11 @@ pub(crate) fn sign(
     )?;
     let traditional_signature = sign_traditional(variant, traditional_private, &representative)?;
 
-    let mut signature = Vec::with_capacity(variant.signature_len());
+    let mut signature = Vec::with_capacity(variant.max_signature_len());
     signature.extend_from_slice(&ml_signature);
     signature.extend_from_slice(&traditional_signature);
-    debug_assert_eq!(signature.len(), variant.signature_len());
+    let (minimum, maximum) = variant.signature_len_bounds();
+    debug_assert!((minimum..=maximum).contains(&signature.len()));
     Ok(signature)
 }
 
@@ -315,25 +381,39 @@ fn sign_traditional(
     match variant {
         CompositeMlDsaVariant::MlDsa44Es256 | CompositeMlDsaVariant::MlDsa65Es256 => {
             use sha2::Digest;
-            let signing_key = p256::ecdsa::SigningKey::from_slice(private)
+            let scalar = decode_ec_private(
+                private,
+                P256_EC_PRIVATE_PREFIX,
+                P256_EC_PRIVATE_SUFFIX,
+                "P-256",
+                32,
+            )?;
+            let signing_key = p256::ecdsa::SigningKey::from_slice(scalar)
                 .map_err(|error| Error::Key(format!("invalid P-256 private key: {error}")))?;
             let digest = sha2::Sha256::digest(message);
             let signature: p256::ecdsa::Signature = signing_key
                 .sign_prehash(&digest)
                 .map_err(|error| Error::Crypto(format!("ECDSA P-256 sign failed: {error}")))?;
-            Ok(signature.to_bytes().to_vec())
+            Ok(signature.to_der().as_bytes().to_vec())
         }
-        CompositeMlDsaVariant::MlDsa87Es384 => {
+        CompositeMlDsaVariant::MlDsa65Es384 | CompositeMlDsaVariant::MlDsa87Es384 => {
             use sha2::Digest;
-            let signing_key = p384::ecdsa::SigningKey::from_slice(private)
+            let scalar = decode_ec_private(
+                private,
+                P384_EC_PRIVATE_PREFIX,
+                P384_EC_PRIVATE_SUFFIX,
+                "P-384",
+                48,
+            )?;
+            let signing_key = p384::ecdsa::SigningKey::from_slice(scalar)
                 .map_err(|error| Error::Key(format!("invalid P-384 private key: {error}")))?;
             let digest = sha2::Sha384::digest(message);
             let signature: p384::ecdsa::Signature = signing_key
                 .sign_prehash(&digest)
                 .map_err(|error| Error::Crypto(format!("ECDSA P-384 sign failed: {error}")))?;
-            Ok(signature.to_bytes().to_vec())
+            Ok(signature.to_der().as_bytes().to_vec())
         }
-        CompositeMlDsaVariant::MlDsa44Ed25519 | CompositeMlDsaVariant::MlDsa65Ed25519 => {
+        CompositeMlDsaVariant::MlDsa44Ed25519 => {
             use ed25519_dalek::Signer;
             let bytes: &[u8; 32] = private
                 .try_into()
@@ -342,11 +422,6 @@ fn sign_traditional(
                 .sign(message)
                 .to_bytes()
                 .to_vec())
-        }
-        CompositeMlDsaVariant::MlDsa87Ed448 => {
-            let signing_key = ed448_goldilocks::SigningKey::try_from(private)
-                .map_err(|error| Error::Key(format!("invalid Ed448 private key: {error}")))?;
-            Ok(signing_key.sign_raw(message).to_bytes().to_vec())
         }
     }
 }
@@ -377,13 +452,18 @@ pub(crate) fn verify(
             variant.name()
         )));
     }
-    if signature.len() != variant.signature_len() {
+    let (minimum, maximum) = variant.signature_len_bounds();
+    if !(minimum..=maximum).contains(&signature.len()) {
+        return Ok(false);
+    }
+
+    let (ml_signature, traditional_signature) = signature.split_at(variant.ml_dsa_signature_len());
+    if !traditional_signature_is_canonical(variant, traditional_signature) {
         return Ok(false);
     }
 
     let representative = message_representative(variant, message);
     let (ml_public, traditional_public) = public.split_at(variant.ml_dsa_public_key_len());
-    let (ml_signature, traditional_signature) = signature.split_at(variant.ml_dsa_signature_len());
 
     // Evaluate both components even if the first fails. Besides following the
     // draft literally, this avoids exposing which component rejected a
@@ -448,35 +528,29 @@ fn verify_traditional(
     match variant {
         CompositeMlDsaVariant::MlDsa44Es256 | CompositeMlDsaVariant::MlDsa65Es256 => {
             use sha2::Digest;
-            let Ok(encoded) = uncompressed_sec1(public, 64) else {
+            let Ok(verifying_key) = p256::ecdsa::VerifyingKey::from_sec1_bytes(public) else {
                 return false;
             };
-            let Ok(verifying_key) = p256::ecdsa::VerifyingKey::from_sec1_bytes(&encoded) else {
-                return false;
-            };
-            let Ok(signature) = p256::ecdsa::Signature::from_slice(signature) else {
+            let Ok(signature) = p256::ecdsa::Signature::from_der(signature) else {
                 return false;
             };
             verifying_key
                 .verify_prehash(&sha2::Sha256::digest(message), &signature)
                 .is_ok()
         }
-        CompositeMlDsaVariant::MlDsa87Es384 => {
+        CompositeMlDsaVariant::MlDsa65Es384 | CompositeMlDsaVariant::MlDsa87Es384 => {
             use sha2::Digest;
-            let Ok(encoded) = uncompressed_sec1(public, 96) else {
+            let Ok(verifying_key) = p384::ecdsa::VerifyingKey::from_sec1_bytes(public) else {
                 return false;
             };
-            let Ok(verifying_key) = p384::ecdsa::VerifyingKey::from_sec1_bytes(&encoded) else {
-                return false;
-            };
-            let Ok(signature) = p384::ecdsa::Signature::from_slice(signature) else {
+            let Ok(signature) = p384::ecdsa::Signature::from_der(signature) else {
                 return false;
             };
             verifying_key
                 .verify_prehash(&sha2::Sha384::digest(message), &signature)
                 .is_ok()
         }
-        CompositeMlDsaVariant::MlDsa44Ed25519 | CompositeMlDsaVariant::MlDsa65Ed25519 => {
+        CompositeMlDsaVariant::MlDsa44Ed25519 => {
             let Ok(public) = <&[u8; 32]>::try_from(public) else {
                 return false;
             };
@@ -488,23 +562,25 @@ fn verify_traditional(
             };
             verifying_key.verify_strict(message, &signature).is_ok()
         }
-        CompositeMlDsaVariant::MlDsa87Ed448 => {
-            let Ok(public) = <&[u8; 57]>::try_from(public) else {
-                return false;
-            };
-            let Ok(verifying_key) = ed448_goldilocks::VerifyingKey::from_bytes(public) else {
-                return false;
-            };
-            let Ok(signature) = ed448_goldilocks::Signature::from_slice(signature) else {
-                return false;
-            };
-            verifying_key.verify_raw(&signature, message).is_ok()
-        }
     }
 }
 
-fn traditional_private_len(variant: CompositeMlDsaVariant) -> usize {
-    variant.private_key_len() - ML_DSA_SEED_LEN
+fn traditional_signature_is_canonical(variant: CompositeMlDsaVariant, signature: &[u8]) -> bool {
+    match variant {
+        CompositeMlDsaVariant::MlDsa44Es256 | CompositeMlDsaVariant::MlDsa65Es256 => {
+            let Ok(parsed) = p256::ecdsa::Signature::from_der(signature) else {
+                return false;
+            };
+            parsed.to_der().as_bytes() == signature
+        }
+        CompositeMlDsaVariant::MlDsa65Es384 | CompositeMlDsaVariant::MlDsa87Es384 => {
+            let Ok(parsed) = p384::ecdsa::Signature::from_der(signature) else {
+                return false;
+            };
+            parsed.to_der().as_bytes() == signature
+        }
+        CompositeMlDsaVariant::MlDsa44Ed25519 => signature.len() == 64,
+    }
 }
 
 /// Build the byte string signed by both component algorithms.
@@ -514,18 +590,9 @@ fn message_representative(variant: CompositeMlDsaVariant, message: &[u8]) -> Vec
     let prehash = match variant {
         CompositeMlDsaVariant::MlDsa44Es256 => sha2::Sha256::digest(message).to_vec(),
         CompositeMlDsaVariant::MlDsa65Es256
+        | CompositeMlDsaVariant::MlDsa65Es384
         | CompositeMlDsaVariant::MlDsa87Es384
-        | CompositeMlDsaVariant::MlDsa44Ed25519
-        | CompositeMlDsaVariant::MlDsa65Ed25519 => sha2::Sha512::digest(message).to_vec(),
-        CompositeMlDsaVariant::MlDsa87Ed448 => {
-            use sha3::digest::{ExtendableOutput, Update, XofReader};
-            let mut hasher = sha3::Shake256::default();
-            hasher.update(message);
-            let mut reader = hasher.finalize_xof();
-            let mut output = [0u8; 64];
-            reader.read(&mut output);
-            output.to_vec()
-        }
+        | CompositeMlDsaVariant::MlDsa44Ed25519 => sha2::Sha512::digest(message).to_vec(),
     };
 
     let mut representative = Vec::with_capacity(
@@ -546,19 +613,67 @@ mod tests {
     use crate::traits::{Signer, Verifier};
 
     #[test]
-    fn draft_metadata_lengths_are_exact() {
+    fn draft07_metadata_is_exact() {
         let expected = [
-            (CompositeMlDsaVariant::MlDsa44Es256, 1_376, 64, 2_484),
-            (CompositeMlDsaVariant::MlDsa65Es256, 2_016, 64, 3_373),
-            (CompositeMlDsaVariant::MlDsa87Es384, 2_688, 80, 4_723),
-            (CompositeMlDsaVariant::MlDsa44Ed25519, 1_344, 64, 2_484),
-            (CompositeMlDsaVariant::MlDsa65Ed25519, 1_984, 64, 3_373),
-            (CompositeMlDsaVariant::MlDsa87Ed448, 2_649, 89, 4_741),
+            (
+                CompositeMlDsaVariant::MlDsa44Es256,
+                "ML-DSA-44-ES256",
+                b"COMPSIG-MLDSA44-ECDSA-P256-SHA256".as_slice(),
+                MlDsaVariant::MlDsa44,
+                1_377,
+                83,
+                (2_428, 2_492),
+            ),
+            (
+                CompositeMlDsaVariant::MlDsa65Es256,
+                "ML-DSA-65-ES256",
+                b"COMPSIG-MLDSA65-ECDSA-P256-SHA512".as_slice(),
+                MlDsaVariant::MlDsa65,
+                2_017,
+                83,
+                (3_317, 3_381),
+            ),
+            (
+                CompositeMlDsaVariant::MlDsa65Es384,
+                "ML-DSA-65-ES384",
+                b"COMPSIG-MLDSA65-ECDSA-P384-SHA512".as_slice(),
+                MlDsaVariant::MlDsa65,
+                2_049,
+                96,
+                (3_317, 3_413),
+            ),
+            (
+                CompositeMlDsaVariant::MlDsa87Es384,
+                "ML-DSA-87-ES384",
+                b"COMPSIG-MLDSA87-ECDSA-P384-SHA512".as_slice(),
+                MlDsaVariant::MlDsa87,
+                2_689,
+                96,
+                (4_635, 4_731),
+            ),
+            (
+                CompositeMlDsaVariant::MlDsa44Ed25519,
+                "ML-DSA-44-Ed25519",
+                b"COMPSIG-MLDSA44-Ed25519-SHA512".as_slice(),
+                MlDsaVariant::MlDsa44,
+                1_344,
+                64,
+                (2_484, 2_484),
+            ),
         ];
-        for (variant, public, private, signature) in expected {
+        for (variant, name, label, ml_dsa, public, private, signature_bounds) in expected {
+            assert_eq!(variant.name(), name);
+            assert_eq!(variant.label(), label);
+            assert_eq!(variant.ml_dsa_variant(), ml_dsa);
             assert_eq!(variant.public_key_len(), public, "{}", variant.name());
             assert_eq!(variant.private_key_len(), private, "{}", variant.name());
-            assert_eq!(variant.signature_len(), signature, "{}", variant.name());
+            assert_eq!(
+                variant.signature_len_bounds(),
+                signature_bounds,
+                "{}",
+                variant.name()
+            );
+            assert_eq!(variant.max_signature_len(), signature_bounds.1);
         }
     }
 
@@ -567,7 +682,7 @@ mod tests {
         let cases = [
             (
                 CompositeMlDsaVariant::MlDsa44Es256,
-                "436f6d706f73697465416c676f726974686d5369676e61747572657332303235434f4d505349472d4d4c44534134342d45434453412d503235362d534841323536004dc3664a13a79a1e3b82ba12b77a0716b5a3eb10f399eb89d881f5812650f9e7",
+                "436f6d706f73697465416c676f726974686d5369676e61747572657332303235434f4d505349472d4d4c44534134342d45434453412d503235362d53484132353600ba9670882b8315b4c583eafaeb079e0488fc557aba239ba5f9f562fea63fee52",
             ),
             (
                 CompositeMlDsaVariant::MlDsa44Ed25519,
@@ -575,28 +690,23 @@ mod tests {
             ),
             (
                 CompositeMlDsaVariant::MlDsa65Es256,
-                "436f6d706f73697465416c676f726974686d5369676e61747572657332303235434f4d505349472d4d4c44534136352d45434453412d503235362d5348413531320083d72345d7781ec2af44f53f717b55da668f876eb1fa59abe0e737341f53ab9763d8220ea65f803b7947fc8e950c2c18acff030bdaf8563431f3d582f6ef4247",
+                "436f6d706f73697465416c676f726974686d5369676e61747572657332303235434f4d505349472d4d4c44534136352d45434453412d503235362d534841353132003c0860140c9827362bea6ce409bad08c87f67b85daf9ed683ef2e6af2bc559a92ccaff26d3da9ee6b7cad46d1332f08ec2ca4b817ca5c27d3f260b73cf4325b4",
             ),
             (
-                CompositeMlDsaVariant::MlDsa65Ed25519,
-                "436f6d706f73697465416c676f726974686d5369676e61747572657332303235434f4d505349472d4d4c44534136352d456432353531392d534841353132009baf58046749538103f9d14500c2e6a53857983cee47d2a8b6f6170ecee7ba4f854c69a342305faeb17563aa5269250d7be5c3ec63a4e9429e1f5399f014a7f1",
+                CompositeMlDsaVariant::MlDsa65Es384,
+                "436f6d706f73697465416c676f726974686d5369676e61747572657332303235434f4d505349472d4d4c44534136352d45434453412d503338342d534841353132003152f0f3015a53da1d13a562034a375f3f0137ddec8e160f319c3cb22d930665cbdc8329b71e7aedc3c123527f540734a3c1228aec72ed0ed261a60802bf8328",
             ),
             (
                 CompositeMlDsaVariant::MlDsa87Es384,
-                "436f6d706f73697465416c676f726974686d5369676e61747572657332303235434f4d505349472d4d4c44534138372d45434453412d503338342d534841353132008a6a432968518367ecc05f10bad14c4156a86024c373bff89757ea849db7b00cb8948c747cc83231e5502b536c7197e3acf52525320e60afd3b88f32fbb6c4e3",
-            ),
-            (
-                CompositeMlDsaVariant::MlDsa87Ed448,
-                "436f6d706f73697465416c676f726974686d5369676e61747572657332303235434f4d505349472d4d4c44534138372d45643434382d5348414b4532353600c86e106632b46f3f7ada053b838a8cbf21f8773ee7b1f1f2bb80d108008c2378d18bf1a314a40faefed6bbd88bbda4cbae01e4d335b9097c7862e3750b4c7414",
+                "436f6d706f73697465416c676f726974686d5369676e61747572657332303235434f4d505349472d4d4c44534138372d45434453412d503338342d53484135313200c6e74eec87cc66427e79b59b94d43773c7e5f186967e8be973ed9d3f56fdab8cc6037c003b066915d54565074e83ab2e4f2ef6a1921ca96231fe6a6b6b63b109",
             ),
         ];
         let messages = [
-            b"eyJhbGciOiJNTC1EU0EtNDQtRVMyNTYiLCJraWQiOiJoVi1RMW9ZZDNqYmlnWXRTVjNVejRpaWR4VTFlSl8wQTNvdEJYMXY3OTNFIn0.SXQncyBhIGRhbmdlcm91cyBidXNpbmVzcywgRnJvZG8sIGdvaW5nIG91dCB5b3VyIGRvb3Iu".as_slice(),
+            b"eyJhbGciOiJNTC1EU0EtNDQtRVMyNTYiLCJraWQiOiJiSjhhQTdaSXNIWU5HYjRHVmFJeHVweUhMbUZOdVUxalRoeHFBWEswU2lvIn0.SXQncyBhIGRhbmdlcm91cyBidXNpbmVzcywgRnJvZG8sIGdvaW5nIG91dCB5b3VyIGRvb3Iu".as_slice(),
             b"eyJhbGciOiJNTC1EU0EtNDQtRWQyNTUxOSIsImtpZCI6IjVFVHp0eWFBUWt2ZmxobWpKNm10ZHdsV0ViM05yNHltY0RwTjhlWFE4aDQifQ.SXQncyBhIGRhbmdlcm91cyBidXNpbmVzcywgRnJvZG8sIGdvaW5nIG91dCB5b3VyIGRvb3Iu".as_slice(),
-            b"eyJhbGciOiJNTC1EU0EtNjUtRVMyNTYiLCJraWQiOiJkTFE4R2ZpZWZST2kxSWFMaloxb09mSTBUVndmeTVvVzBQZzBjVlg1TlJvIn0.SXQncyBhIGRhbmdlcm91cyBidXNpbmVzcywgRnJvZG8sIGdvaW5nIG91dCB5b3VyIGRvb3Iu".as_slice(),
-            b"eyJhbGciOiJNTC1EU0EtNjUtRWQyNTUxOSIsImtpZCI6Ijg3Vm4zSlRtdlRkeHZwZXR2MHJBNUd3Zm9MbkNrTXhCRENKdllnRlZ1aDQifQ.SXQncyBhIGRhbmdlcm91cyBidXNpbmVzcywgRnJvZG8sIGdvaW5nIG91dCB5b3VyIGRvb3Iu".as_slice(),
-            b"eyJhbGciOiJNTC1EU0EtODctRVMzODQiLCJraWQiOiJUTTJnQnVHRW52YmNFZUlEYnJ4Y2JfNF9FTjlDakVYaGZxZUR3Q1RNZktzIn0.SXQncyBhIGRhbmdlcm91cyBidXNpbmVzcywgRnJvZG8sIGdvaW5nIG91dCB5b3VyIGRvb3Iu".as_slice(),
-            b"eyJhbGciOiJNTC1EU0EtODctRWQ0NDgiLCJraWQiOiJxVnNTaHVBVXVFNUVVYnFJNDgxTHNyYXJSX2tLZHJpeDByblZKMjI2S280In0.SXQncyBhIGRhbmdlcm91cyBidXNpbmVzcywgRnJvZG8sIGdvaW5nIG91dCB5b3VyIGRvb3Iu".as_slice(),
+            b"eyJhbGciOiJNTC1EU0EtNjUtRVMyNTYiLCJraWQiOiJSS2NrWXBaRC1GajQ5NFE0dmFlTm1xNmMzbXFnX0VoTGtpVU9vNW1oTllFIn0.SXQncyBhIGRhbmdlcm91cyBidXNpbmVzcywgRnJvZG8sIGdvaW5nIG91dCB5b3VyIGRvb3Iu".as_slice(),
+            b"eyJhbGciOiJNTC1EU0EtNjUtRVMzODQiLCJraWQiOiJxbW82ZFQ3cjZnSy1GUVE2dk5WbS0tSjJXeHlDM21oTnU0VTh5bjB3MzV3In0.SXQncyBhIGRhbmdlcm91cyBidXNpbmVzcywgRnJvZG8sIGdvaW5nIG91dCB5b3VyIGRvb3Iu".as_slice(),
+            b"eyJhbGciOiJNTC1EU0EtODctRVMzODQiLCJraWQiOiJ5SDdIemgtdjRqUU9jYThuNnZMdEZPRzMxbzBwVDJNRFpENUZ0dlE3UmVnIn0.SXQncyBhIGRhbmdlcm91cyBidXNpbmVzcywgRnJvZG8sIGdvaW5nIG91dCB5b3VyIGRvb3Iu".as_slice(),
         ];
 
         for ((variant, expected), message) in cases.into_iter().zip(messages) {
@@ -647,7 +757,8 @@ mod tests {
                         .expect("composite verifier");
                     let message = b"composite signatures require both components";
                     let signature = signer.sign(message).expect("composite sign");
-                    assert_eq!(signature.len(), variant.signature_len());
+                    let (minimum, maximum) = variant.signature_len_bounds();
+                    assert!((minimum..=maximum).contains(&signature.len()));
                     assert!(
                         verifier
                             .verify(message, &signature)
@@ -721,6 +832,164 @@ mod tests {
         let traditional_offset = variant.ml_dsa_public_key_len();
         invalid_point[traditional_offset..].fill(0);
         assert!(SoftwareKey::from_composite_ml_dsa(variant, None, &invalid_point).is_err());
+    }
+
+    #[test]
+    fn ecdsa_private_keys_require_the_exact_draft07_encoding() {
+        let cases = [
+            (
+                CompositeMlDsaVariant::MlDsa44Es256,
+                P256_EC_PRIVATE_PREFIX,
+                P256_EC_PRIVATE_SUFFIX,
+                32,
+            ),
+            (
+                CompositeMlDsaVariant::MlDsa65Es384,
+                P384_EC_PRIVATE_PREFIX,
+                P384_EC_PRIVATE_SUFFIX,
+                48,
+            ),
+        ];
+
+        for (variant, prefix, suffix, scalar_len) in cases {
+            let key = generate_composite_ml_dsa(variant).expect("key generation");
+            let private = key.export_composite_private().expect("private export");
+            let encoded = &private[ML_DSA_SEED_LEN..];
+            assert!(encoded.starts_with(prefix));
+            assert!(encoded.ends_with(suffix));
+            assert_eq!(encoded.len(), prefix.len() + scalar_len + suffix.len());
+
+            let public = key.export_composite_public().expect("public export");
+            let mut wrong_parameters = private.to_vec();
+            *wrong_parameters.last_mut().expect("non-empty encoding") ^= 1;
+            assert!(
+                SoftwareKey::from_composite_ml_dsa(variant, Some(&wrong_parameters), &public,)
+                    .is_err()
+            );
+
+            let raw_scalar = &encoded[prefix.len()..prefix.len() + scalar_len];
+            let mut draft03_private = private[..ML_DSA_SEED_LEN].to_vec();
+            draft03_private.extend_from_slice(raw_scalar);
+            assert!(
+                SoftwareKey::from_composite_ml_dsa(variant, Some(&draft03_private), &public,)
+                    .is_err()
+            );
+
+            let mut zero_scalar = private.to_vec();
+            zero_scalar
+                [ML_DSA_SEED_LEN + prefix.len()..ML_DSA_SEED_LEN + prefix.len() + scalar_len]
+                .fill(0);
+            assert!(
+                SoftwareKey::from_composite_ml_dsa(variant, Some(&zero_scalar), &public).is_err()
+            );
+
+            let mut out_of_range_scalar = private.to_vec();
+            out_of_range_scalar
+                [ML_DSA_SEED_LEN + prefix.len()..ML_DSA_SEED_LEN + prefix.len() + scalar_len]
+                .fill(0xff);
+            assert!(SoftwareKey::from_composite_ml_dsa(
+                variant,
+                Some(&out_of_range_scalar),
+                &public,
+            )
+            .is_err());
+
+            let mut with_public_field = private.to_vec();
+            with_public_field.extend_from_slice(&[0xa1, 0x03, 0x03, 0x01, 0x00]);
+            assert!(
+                SoftwareKey::from_composite_ml_dsa(variant, Some(&with_public_field), &public,)
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn ecdsa_public_keys_require_uncompressed_points() {
+        for variant in [
+            CompositeMlDsaVariant::MlDsa44Es256,
+            CompositeMlDsaVariant::MlDsa65Es384,
+        ] {
+            let key = generate_composite_ml_dsa(variant).expect("key generation");
+            let public = key.export_composite_public().expect("public export");
+            let offset = variant.ml_dsa_public_key_len();
+            assert_eq!(public[offset], 0x04);
+
+            let mut missing_prefix = public.clone();
+            missing_prefix[offset] = 0x05;
+            assert!(SoftwareKey::from_composite_ml_dsa(variant, None, &missing_prefix).is_err());
+
+            let mut draft03_public = public[..offset].to_vec();
+            draft03_public.extend_from_slice(&public[offset + 1..]);
+            assert!(SoftwareKey::from_composite_ml_dsa(variant, None, &draft03_public).is_err());
+
+            let mut compressed = public[..offset].to_vec();
+            compressed.push(0x02);
+            compressed.extend_from_slice(&public[offset + 1..offset + 33]);
+            assert!(SoftwareKey::from_composite_ml_dsa(variant, None, &compressed).is_err());
+        }
+    }
+
+    #[test]
+    fn ecdsa_signatures_require_one_complete_canonical_der_value() {
+        let valid = [0x30, 0x06, 0x02, 0x01, 0x01, 0x02, 0x01, 0x01];
+        let valid_sign_padded = [0x30, 0x07, 0x02, 0x02, 0x00, 0x80, 0x02, 0x01, 0x01];
+        let malformed: &[&[u8]] = &[
+            &[],
+            &[0x31, 0x06, 0x02, 0x01, 0x01, 0x02, 0x01, 0x01],
+            &[0x30, 0x81, 0x06, 0x02, 0x01, 0x01, 0x02, 0x01, 0x01],
+            &[0x30, 0x05, 0x02, 0x00, 0x02, 0x01, 0x01],
+            &[0x30, 0x06, 0x02, 0x01, 0x80, 0x02, 0x01, 0x01],
+            &[0x30, 0x07, 0x02, 0x02, 0x00, 0x01, 0x02, 0x01, 0x01],
+            &[0x30, 0x06, 0x02, 0x01, 0x01, 0x03, 0x01, 0x01],
+            &[0x30, 0x06, 0x02, 0x01, 0x01, 0x02, 0x01],
+            &[0x30, 0x06, 0x02, 0x01, 0x01, 0x02, 0x01, 0x01, 0x00],
+        ];
+
+        for (variant, scalar_len) in [
+            (CompositeMlDsaVariant::MlDsa44Es256, 32usize),
+            (CompositeMlDsaVariant::MlDsa65Es384, 48usize),
+        ] {
+            assert!(traditional_signature_is_canonical(variant, &valid));
+            assert!(traditional_signature_is_canonical(
+                variant,
+                &valid_sign_padded
+            ));
+            for signature in malformed {
+                assert!(
+                    !traditional_signature_is_canonical(variant, signature),
+                    "{} accepted {}",
+                    variant.name(),
+                    hex::encode(signature)
+                );
+            }
+
+            let mut overlong = vec![0x30, (scalar_len + 6) as u8, 0x02, (scalar_len + 1) as u8];
+            overlong.extend(std::iter::repeat_n(1, scalar_len + 1));
+            overlong.extend_from_slice(&[0x02, 0x01, 0x01]);
+            assert!(!traditional_signature_is_canonical(variant, &overlong));
+        }
+    }
+
+    #[test]
+    fn draft03_raw_ecdsa_signature_is_rejected() {
+        let variant = CompositeMlDsaVariant::MlDsa44Es256;
+        let key = generate_composite_ml_dsa(variant).expect("key generation");
+        let verifier = SoftwareVerifier::new(SignatureAlgorithm::CompositeMlDsa(variant), key)
+            .expect("verifier");
+        let raw_draft03 = vec![0u8; variant.ml_dsa_signature_len() + 64];
+        assert!(!verifier
+            .verify(b"message", &raw_draft03)
+            .expect("malformed signature is invalid"));
+    }
+
+    #[test]
+    fn composite_keys_cannot_cross_variant_boundaries() {
+        let key =
+            generate_composite_ml_dsa(CompositeMlDsaVariant::MlDsa44Es256).expect("key generation");
+        let wrong_algorithm =
+            SignatureAlgorithm::CompositeMlDsa(CompositeMlDsaVariant::MlDsa65Es256);
+        assert!(SoftwareSigner::new(wrong_algorithm, key.clone()).is_err());
+        assert!(SoftwareVerifier::new(wrong_algorithm, key).is_err());
     }
 
     #[test]
