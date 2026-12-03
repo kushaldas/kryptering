@@ -49,7 +49,7 @@ backend test matrix. A parameter combination outside the row returns
 | DSA signatures | with `legacy` | unsupported |
 | 3DES-CBC / 3DES key wrap | with `legacy` | unsupported |
 | ML-DSA / SLH-DSA | feature-dependent | unsupported by stable AWS-LC APIs |
-| Composite ML-DSA (`draft-ietf-jose-pq-composite-sigs-03`) | all six variants with `post-quantum` | unsupported |
+| Composite ML-DSA (`draft-ietf-jose-pq-composite-sigs-07`) | all five variants with `post-quantum` | unsupported |
 
 The authoritative queries are `supports(Operation)` for a single fully
 parameterized operation and `capabilities()` for the complete tested registry.
@@ -105,8 +105,8 @@ by aws-lc-rs.
 Provider-specific public key enums are replaced by the cloneable,
 `Arc`-backed `SoftwareKey`. Import PKCS#8 private keys, SPKI public keys, raw
 symmetric bytes, X25519 components, neutral finite-field DH parameters,
-post-quantum DER, or aggregate raw composite ML-DSA keys through explicit
-constructors. Use `algorithm()`, `has_private_key()`, and `public_component()`
+post-quantum DER, or aggregate serialized composite ML-DSA keys through
+explicit constructors. Use `algorithm()`, `has_private_key()`, and `public_component()`
 for metadata; private export is explicit and returns a zeroizing buffer.
 `Debug` never prints secret material.
 

@@ -8,7 +8,7 @@ The compile-time cryptographic provider boundary shared by Kryptering,
 - **Trait-based key abstraction** -- `Signer`, `Verifier`, `Decryptor`, `Encryptor`, `KeyWrapper`, `KeyAgreement` traits that work with both software keys and HSM-backed keys; `Encapsulator`/`Decapsulator` KEM traits (software backend only, for now)
 - **Selectable software provider** -- RustCrypto or AWS-LC
 - **PKCS#11 backend** -- HSM-backed keys via the `cryptoki` crate (SoftHSM2, Kryoptic, hardware HSMs), including Ed448 (`CKM_EDDSA`), secp256k1 / Brainpool ECDSA and ECDH, and X25519 / X448 agreement on tokens that offer `CKK_EC_MONTGOMERY` keys
-- **Post-quantum** -- ML-DSA (FIPS 204), SLH-DSA (FIPS 205), ML-KEM (FIPS 203), and the six composite ML-DSA signatures from `draft-ietf-jose-pq-composite-sigs-03`, with the RustCrypto provider behind a feature flag
+- **Post-quantum** -- pure ML-DSA (FIPS 204 and RFC 9964), SLH-DSA (FIPS 205), ML-KEM (FIPS 203), and the five composite ML-DSA signatures from `draft-ietf-jose-pq-composite-sigs-07` and RFC 10073, with the RustCrypto provider behind a feature flag
 
 ## Supported algorithms
 
@@ -71,7 +71,9 @@ let signature = signer.sign(b"data to sign")?;
 ```
 
 Composite keys are opaque aggregate keys: component keys cannot be turned into
-independent `SoftwareKey` handles. With the RustCrypto provider and `post-quantum` enabled:
+independent `SoftwareKey` handles. Draft-07 supports `ML-DSA-44-ES256`,
+`ML-DSA-65-ES256`, `ML-DSA-65-ES384`, `ML-DSA-87-ES384`, and
+`ML-DSA-44-Ed25519`. With the RustCrypto provider and `post-quantum` enabled:
 
 ```rust
 use kryptering::{

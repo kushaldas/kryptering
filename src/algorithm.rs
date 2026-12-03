@@ -92,7 +92,7 @@ pub enum SignatureAlgorithm {
     #[cfg(feature = "post-quantum")]
     MlDsa(MlDsaVariant),
     /// Composite ML-DSA signatures from
-    /// draft-ietf-jose-pq-composite-sigs-03.
+    /// draft-ietf-jose-pq-composite-sigs-07 and RFC 10073.
     #[cfg(feature = "post-quantum")]
     CompositeMlDsa(CompositeMlDsaVariant),
     #[cfg(feature = "post-quantum")]
@@ -190,9 +190,9 @@ impl MlDsaVariant {
 }
 
 /// Composite ML-DSA signature algorithms defined by
-/// draft-ietf-jose-pq-composite-sigs-03.
+/// draft-ietf-jose-pq-composite-sigs-07.
 ///
-/// The enum is intentionally closed over the six registered combinations.
+/// The enum is intentionally closed over the five draft-07 combinations.
 /// Accepting independently selected component algorithms would allow invalid
 /// combinations of the ML-DSA parameter set, traditional algorithm, prehash,
 /// and domain-separation label.
@@ -201,22 +201,20 @@ impl MlDsaVariant {
 pub enum CompositeMlDsaVariant {
     MlDsa44Es256,
     MlDsa65Es256,
+    MlDsa65Es384,
     MlDsa87Es384,
     MlDsa44Ed25519,
-    MlDsa65Ed25519,
-    MlDsa87Ed448,
 }
 
 #[cfg(feature = "post-quantum")]
 impl CompositeMlDsaVariant {
-    /// Every composite algorithm in draft version `-03`.
-    pub const ALL: [Self; 6] = [
+    /// Every composite algorithm in draft version `-07`.
+    pub const ALL: [Self; 5] = [
         Self::MlDsa44Es256,
         Self::MlDsa65Es256,
+        Self::MlDsa65Es384,
         Self::MlDsa87Es384,
         Self::MlDsa44Ed25519,
-        Self::MlDsa65Ed25519,
-        Self::MlDsa87Ed448,
     ];
 
     /// JOSE/COSE algorithm name.
@@ -225,10 +223,9 @@ impl CompositeMlDsaVariant {
         match self {
             Self::MlDsa44Es256 => "ML-DSA-44-ES256",
             Self::MlDsa65Es256 => "ML-DSA-65-ES256",
+            Self::MlDsa65Es384 => "ML-DSA-65-ES384",
             Self::MlDsa87Es384 => "ML-DSA-87-ES384",
             Self::MlDsa44Ed25519 => "ML-DSA-44-Ed25519",
-            Self::MlDsa65Ed25519 => "ML-DSA-65-Ed25519",
-            Self::MlDsa87Ed448 => "ML-DSA-87-Ed448",
         }
     }
 
@@ -238,10 +235,9 @@ impl CompositeMlDsaVariant {
         match self {
             Self::MlDsa44Es256 => b"COMPSIG-MLDSA44-ECDSA-P256-SHA256",
             Self::MlDsa65Es256 => b"COMPSIG-MLDSA65-ECDSA-P256-SHA512",
+            Self::MlDsa65Es384 => b"COMPSIG-MLDSA65-ECDSA-P384-SHA512",
             Self::MlDsa87Es384 => b"COMPSIG-MLDSA87-ECDSA-P384-SHA512",
             Self::MlDsa44Ed25519 => b"COMPSIG-MLDSA44-Ed25519-SHA512",
-            Self::MlDsa65Ed25519 => b"COMPSIG-MLDSA65-Ed25519-SHA512",
-            Self::MlDsa87Ed448 => b"COMPSIG-MLDSA87-Ed448-SHAKE256",
         }
     }
 
@@ -250,8 +246,8 @@ impl CompositeMlDsaVariant {
     pub const fn ml_dsa_variant(self) -> MlDsaVariant {
         match self {
             Self::MlDsa44Es256 | Self::MlDsa44Ed25519 => MlDsaVariant::MlDsa44,
-            Self::MlDsa65Es256 | Self::MlDsa65Ed25519 => MlDsaVariant::MlDsa65,
-            Self::MlDsa87Es384 | Self::MlDsa87Ed448 => MlDsaVariant::MlDsa87,
+            Self::MlDsa65Es256 | Self::MlDsa65Es384 => MlDsaVariant::MlDsa65,
+            Self::MlDsa87Es384 => MlDsaVariant::MlDsa87,
         }
     }
 
@@ -275,41 +271,51 @@ impl CompositeMlDsaVariant {
         }
     }
 
-    /// Aggregate raw public-key length.
+    /// Aggregate public-key length after RFC 10073 serialization.
     #[must_use]
     pub const fn public_key_len(self) -> usize {
         self.ml_dsa_public_key_len()
             + match self {
-                Self::MlDsa44Es256 | Self::MlDsa65Es256 => 64,
-                Self::MlDsa87Es384 => 96,
-                Self::MlDsa44Ed25519 | Self::MlDsa65Ed25519 => 32,
-                Self::MlDsa87Ed448 => 57,
+                Self::MlDsa44Es256 | Self::MlDsa65Es256 => 65,
+                Self::MlDsa65Es384 | Self::MlDsa87Es384 => 97,
+                Self::MlDsa44Ed25519 => 32,
             }
     }
 
-    /// Aggregate raw private-key length.
+    /// Aggregate private-key length after RFC 10073 serialization.
     ///
-    /// The first 32 bytes are always the ML-DSA seed.
+    /// The first 32 bytes are always the ML-DSA seed. ECDSA private
+    /// components use the draft's exact `ECPrivateKey` DER form.
     #[must_use]
     pub const fn private_key_len(self) -> usize {
         32 + match self {
-            Self::MlDsa44Es256 | Self::MlDsa65Es256 => 32,
-            Self::MlDsa87Es384 => 48,
-            Self::MlDsa44Ed25519 | Self::MlDsa65Ed25519 => 32,
-            Self::MlDsa87Ed448 => 57,
+            Self::MlDsa44Es256 | Self::MlDsa65Es256 => 51,
+            Self::MlDsa65Es384 | Self::MlDsa87Es384 => 64,
+            Self::MlDsa44Ed25519 => 32,
         }
     }
 
-    /// Aggregate raw signature length.
+    /// Inclusive aggregate signature-length bounds.
+    ///
+    /// ECDSA components use variable-length canonical DER. The Ed25519
+    /// component is fixed length, so its lower and upper bounds are equal.
     #[must_use]
-    pub const fn signature_len(self) -> usize {
-        self.ml_dsa_signature_len()
-            + match self {
-                Self::MlDsa44Es256 | Self::MlDsa65Es256 => 64,
-                Self::MlDsa87Es384 => 96,
-                Self::MlDsa44Ed25519 | Self::MlDsa65Ed25519 => 64,
-                Self::MlDsa87Ed448 => 114,
-            }
+    pub const fn signature_len_bounds(self) -> (usize, usize) {
+        let ml_dsa_len = self.ml_dsa_signature_len();
+        match self {
+            Self::MlDsa44Es256 | Self::MlDsa65Es256 => (ml_dsa_len + 8, ml_dsa_len + 72),
+            Self::MlDsa65Es384 | Self::MlDsa87Es384 => (ml_dsa_len + 8, ml_dsa_len + 104),
+            Self::MlDsa44Ed25519 => (ml_dsa_len + 64, ml_dsa_len + 64),
+        }
+    }
+
+    /// Maximum aggregate signature length for bounded allocation.
+    ///
+    /// This is not an exact accepted length for ECDSA composites; use
+    /// [`Self::signature_len_bounds`] when validating input.
+    #[must_use]
+    pub const fn max_signature_len(self) -> usize {
+        self.signature_len_bounds().1
     }
 }
 
