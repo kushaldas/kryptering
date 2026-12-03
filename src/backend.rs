@@ -989,7 +989,7 @@ mod tests {
         }));
     }
 
-    #[cfg(feature = "post-quantum")]
+    #[cfg(all(feature = "post-quantum", feature = "rustcrypto"))]
     #[test]
     fn capability_registry_reports_exactly_the_five_draft07_composites() {
         use crate::algorithm::CompositeMlDsaVariant;
