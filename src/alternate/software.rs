@@ -51,20 +51,18 @@ impl traits::Signer for SoftwareSigner {
                     .ok_or_else(|| Error::Key("HMAC key material is missing".into()))?,
                 data,
             ),
-            algorithm => {
-                let private = self
-                    .key
-                    .private_der()
-                    .ok_or_else(|| Error::Key("private key material is missing".into()))?;
-                aws_lc_sign(algorithm, private, data)
-            }
+            algorithm => aws_lc_sign(algorithm, &self.key, data),
         }
     }
 }
 
-fn aws_lc_sign(algorithm: SignatureAlgorithm, private_der: &[u8], data: &[u8]) -> Result<Vec<u8>> {
+fn aws_lc_sign(
+    algorithm: SignatureAlgorithm,
+    software_key: &SoftwareKey,
+    data: &[u8],
+) -> Result<Vec<u8>> {
     use aws_lc_rs::rand::SystemRandom;
-    use aws_lc_rs::signature::{self, EcdsaKeyPair, Ed25519KeyPair, RsaKeyPair};
+    use aws_lc_rs::signature::{self, EcdsaKeyPair};
 
     match algorithm {
         SignatureAlgorithm::RsaPkcs1v15(hash) | SignatureAlgorithm::RsaPss(hash) => {
@@ -88,14 +86,16 @@ fn aws_lc_sign(algorithm: SignatureAlgorithm, private_der: &[u8], data: &[u8]) -
                     ))
                 }
             };
-            let key = RsaKeyPair::from_pkcs8(private_der)
-                .map_err(|e| Error::Key(format!("AWS-LC RSA private import failed: {e}")))?;
+            let key = software_key.rsa_key_pair()?;
             let mut signature = vec![0u8; key.public_modulus_len()];
             key.sign(encoding, &SystemRandom::new(), data, &mut signature)
                 .map_err(|_| Error::Crypto("AWS-LC RSA signing failed".into()))?;
             Ok(signature)
         }
         SignatureAlgorithm::Ecdsa(curve, hash) => {
+            let private_der = software_key
+                .private_der()
+                .ok_or_else(|| Error::Key("private key material is missing".into()))?;
             let signing_algorithm = match (curve, hash) {
                 (EcCurve::P256, HashAlgorithm::Sha256) => {
                     &signature::ECDSA_P256_SHA256_FIXED_SIGNING
@@ -133,8 +133,7 @@ fn aws_lc_sign(algorithm: SignatureAlgorithm, private_der: &[u8], data: &[u8]) -
                 .map_err(|_| Error::Crypto("AWS-LC ECDSA signing failed".into()))
         }
         SignatureAlgorithm::Ed25519 => {
-            let key = Ed25519KeyPair::from_pkcs8(private_der)
-                .map_err(|e| Error::Key(format!("AWS-LC Ed25519 private import failed: {e}")))?;
+            let key = software_key.ed25519_key_pair()?;
             Ok(key.sign(data).as_ref().to_vec())
         }
         _ => Err(Error::unsupported(
@@ -149,8 +148,8 @@ fn aws_lc_sign(algorithm: SignatureAlgorithm, private_der: &[u8], data: &[u8]) -
 /// with the `legacy` feature; AWS-LC never does.
 fn enforce_rsa_key_size(operation: Operation, key: &SoftwareKey) -> Result<()> {
     let bits = key
-        .public_der()
-        .and_then(crate::key::rsa_spki_modulus_bits)
+        .rsa_modulus_bits()
+        .or_else(|| key.public_der().and_then(crate::key::rsa_spki_modulus_bits))
         .ok_or_else(|| Error::Key("RSA key is not a valid SubjectPublicKeyInfo".into()))?;
     if bits < 2048 {
         return Err(Error::unsupported(

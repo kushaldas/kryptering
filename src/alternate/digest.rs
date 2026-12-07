@@ -37,6 +37,43 @@ impl DigestStream for AwsLcDigest {
     }
 }
 
+/// Concrete, unboxed streaming digest context for the AWS-LC provider.
+pub struct DigestContext {
+    algorithm: HashAlgorithm,
+    context: aws_lc_rs::digest::Context,
+}
+
+impl DigestContext {
+    /// Create a new concrete streaming digest context for `algorithm`.
+    pub fn new(algorithm: HashAlgorithm) -> Result<Self> {
+        require_supported(Operation::Digest(algorithm))?;
+        let aws_algorithm = aws_digest(algorithm).ok_or_else(|| {
+            Error::unsupported(Operation::Digest(algorithm), format!("{algorithm:?}"))
+        })?;
+        Ok(Self {
+            algorithm,
+            context: aws_lc_rs::digest::Context::new(aws_algorithm),
+        })
+    }
+
+    /// Feed bytes into the digest.
+    #[inline]
+    pub fn update(&mut self, data: &[u8]) {
+        self.context.update(data);
+    }
+
+    /// Finalize and return the digest bytes.
+    pub fn finalize(self) -> Result<Vec<u8>> {
+        Ok(self.context.finish().as_ref().to_vec())
+    }
+
+    /// Return the configured hash algorithm.
+    #[inline]
+    pub fn algorithm(&self) -> HashAlgorithm {
+        self.algorithm
+    }
+}
+
 pub fn new_digest(algorithm: HashAlgorithm) -> Result<Box<dyn DigestStream>> {
     require_supported(Operation::Digest(algorithm))?;
     let aws_algorithm = aws_digest(algorithm).ok_or_else(|| {

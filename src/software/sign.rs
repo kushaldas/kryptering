@@ -9,7 +9,6 @@ use crate::digest;
 use crate::error::{Error, Result};
 use crate::key::{RustCryptoKey as SoftwareKey, SoftwareKey as OpaqueSoftwareKey};
 use crate::traits;
-use signature::SignatureEncoding;
 
 // ── Hash dispatch macro ─────────────────────────────────────────────
 
@@ -548,7 +547,6 @@ fn validate_verifying_key(algorithm: &SignatureAlgorithm, key: &SoftwareKey) -> 
 // ── RSA PKCS#1 v1.5 ────────────────────────────────────────────────
 
 fn rsa_pkcs1v15_sign(key: &SoftwareKey, hash: HashAlgorithm, data: &[u8]) -> Result<Vec<u8>> {
-    use signature::RandomizedSigner;
     let SoftwareKey::Rsa {
         private: Some(private_key),
         ..
@@ -559,12 +557,12 @@ fn rsa_pkcs1v15_sign(key: &SoftwareKey, hash: HashAlgorithm, data: &[u8]) -> Res
     // PKCS#1 v1.5 padding is deterministic; the RNG only feeds RSA
     // blinding of the private operation (see .cargo/audit.toml, Marvin).
     // `getrandom::SysRng` is fallible, so an entropy failure is an error
-    // rather than a panic (ADR 0001).
+    // rather than a panic (ADR 0001). Borrow `private_key` directly rather
+    // than cloning all CRT bigints on every signature.
     macro_rules! do_sign {
         ($hasher:ty) => {{
-            let sk = rsa::pkcs1v15::SigningKey::<$hasher>::new(private_key.clone());
-            sk.try_sign_with_rng(&mut getrandom::SysRng, data)
-                .map(|sig| sig.to_vec())
+            private_key
+                .pkcs1v15_sign_with_rng::<$hasher, _>(&mut getrandom::SysRng, data)
                 .map_err(|e| Error::Crypto(format!("RSA PKCS#1 v1.5 sign: {e}")))
         }};
     }
@@ -577,14 +575,15 @@ fn rsa_pkcs1v15_verify(
     data: &[u8],
     sig_bytes: &[u8],
 ) -> Result<bool> {
-    use signature::Verifier;
     let public_key = extract_rsa_public(key)?;
-    let sig = rsa::pkcs1v15::Signature::try_from(sig_bytes)
+    // Preserve Signature::try_from length/empty validation semantics.
+    let _ = rsa::pkcs1v15::Signature::try_from(sig_bytes)
         .map_err(|e| Error::Crypto(format!("invalid RSA signature: {e}")))?;
     macro_rules! do_verify {
         ($hasher:ty) => {{
-            let vk = rsa::pkcs1v15::VerifyingKey::<$hasher>::new(public_key.clone());
-            Ok(vk.verify(data, &sig).is_ok())
+            Ok(public_key
+                .pkcs1v15_verify::<$hasher>(data, sig_bytes)
+                .is_ok())
         }};
     }
     dispatch_hash!(hash, do_verify)
@@ -593,7 +592,6 @@ fn rsa_pkcs1v15_verify(
 // ── RSA-PSS ─────────────────────────────────────────────────────────
 
 fn rsa_pss_sign(key: &SoftwareKey, hash: HashAlgorithm, data: &[u8]) -> Result<Vec<u8>> {
-    use signature::RandomizedSigner;
     let SoftwareKey::Rsa {
         private: Some(private_key),
         ..
@@ -605,9 +603,8 @@ fn rsa_pss_sign(key: &SoftwareKey, hash: HashAlgorithm, data: &[u8]) -> Result<V
     // (fallible, stateless, fork-safe; see docs/adr/0001-rng-choice.md).
     macro_rules! do_sign {
         ($hasher:ty) => {{
-            let sk = rsa::pss::SigningKey::<$hasher>::new(private_key.clone());
-            sk.try_sign_with_rng(&mut getrandom::SysRng, data)
-                .map(|sig| sig.to_vec())
+            private_key
+                .pss_sign_with_rng::<$hasher, _>(&mut getrandom::SysRng, data)
                 .map_err(|e| Error::Crypto(format!("RSA-PSS sign: {e}")))
         }};
     }
@@ -627,14 +624,16 @@ fn rsa_pss_verify(
         .map_err(|e| Error::Crypto(format!("invalid RSA-PSS signature: {e}")))?;
     macro_rules! do_verify {
         ($hasher:ty) => {{
-            let vk = match salt_len {
-                Some(salt_len) => rsa::pss::VerifyingKey::<$hasher>::new_with_salt_len(
-                    public_key.clone(),
-                    salt_len,
-                ),
-                None => rsa::pss::VerifyingKey::<$hasher>::new(public_key.clone()),
-            };
-            Ok(vk.verify(data, &sig).is_ok())
+            match salt_len {
+                Some(salt_len) => {
+                    let vk = rsa::pss::VerifyingKey::<$hasher>::new_with_salt_len(
+                        public_key.clone(),
+                        salt_len,
+                    );
+                    Ok(vk.verify(data, &sig).is_ok())
+                }
+                None => Ok(public_key.pss_verify::<$hasher>(data, sig_bytes).is_ok()),
+            }
         }};
     }
     dispatch_hash!(hash, do_verify)
