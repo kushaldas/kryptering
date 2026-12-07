@@ -15,7 +15,11 @@ pub trait DigestStream: Send {
 /// Unlike [`new_digest`], this avoids heap allocation and dynamic dispatch on
 /// hot streaming paths (such as C14N -> digest pipelines) while exposing the
 /// exact same semantics and algorithm coverage.
-pub enum DigestContext {
+pub struct DigestContext {
+    inner: DigestContextInner,
+}
+
+enum DigestContextInner {
     Sha1(sha1::Sha1),
     Sha224(sha2::Sha224),
     Sha256(sha2::Sha256),
@@ -35,79 +39,80 @@ impl DigestContext {
     /// Create a new concrete streaming digest context for `algorithm`.
     pub fn new(algorithm: HashAlgorithm) -> Result<Self> {
         require_supported(Operation::Digest(algorithm))?;
-        Ok(match algorithm {
-            HashAlgorithm::Sha1 => Self::Sha1(sha1::Sha1::new()),
-            HashAlgorithm::Sha224 => Self::Sha224(sha2::Sha224::new()),
-            HashAlgorithm::Sha256 => Self::Sha256(sha2::Sha256::new()),
-            HashAlgorithm::Sha384 => Self::Sha384(sha2::Sha384::new()),
-            HashAlgorithm::Sha512 => Self::Sha512(sha2::Sha512::new()),
-            HashAlgorithm::Sha3_224 => Self::Sha3_224(sha3::Sha3_224::new()),
-            HashAlgorithm::Sha3_256 => Self::Sha3_256(sha3::Sha3_256::new()),
-            HashAlgorithm::Sha3_384 => Self::Sha3_384(sha3::Sha3_384::new()),
-            HashAlgorithm::Sha3_512 => Self::Sha3_512(sha3::Sha3_512::new()),
+        let inner = match algorithm {
+            HashAlgorithm::Sha1 => DigestContextInner::Sha1(sha1::Sha1::new()),
+            HashAlgorithm::Sha224 => DigestContextInner::Sha224(sha2::Sha224::new()),
+            HashAlgorithm::Sha256 => DigestContextInner::Sha256(sha2::Sha256::new()),
+            HashAlgorithm::Sha384 => DigestContextInner::Sha384(sha2::Sha384::new()),
+            HashAlgorithm::Sha512 => DigestContextInner::Sha512(sha2::Sha512::new()),
+            HashAlgorithm::Sha3_224 => DigestContextInner::Sha3_224(sha3::Sha3_224::new()),
+            HashAlgorithm::Sha3_256 => DigestContextInner::Sha3_256(sha3::Sha3_256::new()),
+            HashAlgorithm::Sha3_384 => DigestContextInner::Sha3_384(sha3::Sha3_384::new()),
+            HashAlgorithm::Sha3_512 => DigestContextInner::Sha3_512(sha3::Sha3_512::new()),
             #[cfg(feature = "legacy")]
-            HashAlgorithm::Md5 => Self::Md5(md5::Md5::new()),
+            HashAlgorithm::Md5 => DigestContextInner::Md5(md5::Md5::new()),
             #[cfg(feature = "legacy")]
-            HashAlgorithm::Ripemd160 => Self::Ripemd160(ripemd::Ripemd160::new()),
-        })
+            HashAlgorithm::Ripemd160 => DigestContextInner::Ripemd160(ripemd::Ripemd160::new()),
+        };
+        Ok(Self { inner })
     }
 
     /// Feed bytes into the digest.
     #[inline]
     pub fn update(&mut self, data: &[u8]) {
-        match self {
-            Self::Sha256(h) => h.update(data),
-            Self::Sha1(h) => h.update(data),
-            Self::Sha384(h) => h.update(data),
-            Self::Sha512(h) => h.update(data),
-            Self::Sha224(h) => h.update(data),
-            Self::Sha3_224(h) => h.update(data),
-            Self::Sha3_256(h) => h.update(data),
-            Self::Sha3_384(h) => h.update(data),
-            Self::Sha3_512(h) => h.update(data),
+        match &mut self.inner {
+            DigestContextInner::Sha256(h) => h.update(data),
+            DigestContextInner::Sha1(h) => h.update(data),
+            DigestContextInner::Sha384(h) => h.update(data),
+            DigestContextInner::Sha512(h) => h.update(data),
+            DigestContextInner::Sha224(h) => h.update(data),
+            DigestContextInner::Sha3_224(h) => h.update(data),
+            DigestContextInner::Sha3_256(h) => h.update(data),
+            DigestContextInner::Sha3_384(h) => h.update(data),
+            DigestContextInner::Sha3_512(h) => h.update(data),
             #[cfg(feature = "legacy")]
-            Self::Md5(h) => h.update(data),
+            DigestContextInner::Md5(h) => h.update(data),
             #[cfg(feature = "legacy")]
-            Self::Ripemd160(h) => h.update(data),
+            DigestContextInner::Ripemd160(h) => h.update(data),
         }
     }
 
     /// Finalize and return the digest bytes.
     pub fn finalize(self) -> Result<Vec<u8>> {
-        Ok(match self {
-            Self::Sha256(h) => h.finalize().to_vec(),
-            Self::Sha1(h) => h.finalize().to_vec(),
-            Self::Sha384(h) => h.finalize().to_vec(),
-            Self::Sha512(h) => h.finalize().to_vec(),
-            Self::Sha224(h) => h.finalize().to_vec(),
-            Self::Sha3_224(h) => h.finalize().to_vec(),
-            Self::Sha3_256(h) => h.finalize().to_vec(),
-            Self::Sha3_384(h) => h.finalize().to_vec(),
-            Self::Sha3_512(h) => h.finalize().to_vec(),
+        Ok(match self.inner {
+            DigestContextInner::Sha256(h) => h.finalize().to_vec(),
+            DigestContextInner::Sha1(h) => h.finalize().to_vec(),
+            DigestContextInner::Sha384(h) => h.finalize().to_vec(),
+            DigestContextInner::Sha512(h) => h.finalize().to_vec(),
+            DigestContextInner::Sha224(h) => h.finalize().to_vec(),
+            DigestContextInner::Sha3_224(h) => h.finalize().to_vec(),
+            DigestContextInner::Sha3_256(h) => h.finalize().to_vec(),
+            DigestContextInner::Sha3_384(h) => h.finalize().to_vec(),
+            DigestContextInner::Sha3_512(h) => h.finalize().to_vec(),
             #[cfg(feature = "legacy")]
-            Self::Md5(h) => h.finalize().to_vec(),
+            DigestContextInner::Md5(h) => h.finalize().to_vec(),
             #[cfg(feature = "legacy")]
-            Self::Ripemd160(h) => h.finalize().to_vec(),
+            DigestContextInner::Ripemd160(h) => h.finalize().to_vec(),
         })
     }
 
     /// Return the configured hash algorithm.
     #[inline]
     pub fn algorithm(&self) -> HashAlgorithm {
-        match self {
-            Self::Sha1(_) => HashAlgorithm::Sha1,
-            Self::Sha224(_) => HashAlgorithm::Sha224,
-            Self::Sha256(_) => HashAlgorithm::Sha256,
-            Self::Sha384(_) => HashAlgorithm::Sha384,
-            Self::Sha512(_) => HashAlgorithm::Sha512,
-            Self::Sha3_224(_) => HashAlgorithm::Sha3_224,
-            Self::Sha3_256(_) => HashAlgorithm::Sha3_256,
-            Self::Sha3_384(_) => HashAlgorithm::Sha3_384,
-            Self::Sha3_512(_) => HashAlgorithm::Sha3_512,
+        match &self.inner {
+            DigestContextInner::Sha1(_) => HashAlgorithm::Sha1,
+            DigestContextInner::Sha224(_) => HashAlgorithm::Sha224,
+            DigestContextInner::Sha256(_) => HashAlgorithm::Sha256,
+            DigestContextInner::Sha384(_) => HashAlgorithm::Sha384,
+            DigestContextInner::Sha512(_) => HashAlgorithm::Sha512,
+            DigestContextInner::Sha3_224(_) => HashAlgorithm::Sha3_224,
+            DigestContextInner::Sha3_256(_) => HashAlgorithm::Sha3_256,
+            DigestContextInner::Sha3_384(_) => HashAlgorithm::Sha3_384,
+            DigestContextInner::Sha3_512(_) => HashAlgorithm::Sha3_512,
             #[cfg(feature = "legacy")]
-            Self::Md5(_) => HashAlgorithm::Md5,
+            DigestContextInner::Md5(_) => HashAlgorithm::Md5,
             #[cfg(feature = "legacy")]
-            Self::Ripemd160(_) => HashAlgorithm::Ripemd160,
+            DigestContextInner::Ripemd160(_) => HashAlgorithm::Ripemd160,
         }
     }
 }
