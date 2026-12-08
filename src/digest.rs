@@ -439,6 +439,73 @@ mod tests {
         assert_eq!(result, expected);
     }
 
+    /// Verify RustCrypto's unboxed `DigestContext` matches one-shot `digest()`
+    /// and boxed `new_digest()` across every enabled algorithm (including
+    /// `legacy` hashes), covering empty inputs, multi-block chunked inputs
+    /// crossing every hash block size, and `algorithm()` reporting.
+    #[test]
+    fn digest_context_matches_boxed_and_one_shot_for_all_algorithms() {
+        let algorithms: &[HashAlgorithm] = &[
+            HashAlgorithm::Sha1,
+            HashAlgorithm::Sha224,
+            HashAlgorithm::Sha256,
+            HashAlgorithm::Sha384,
+            HashAlgorithm::Sha512,
+            HashAlgorithm::Sha3_224,
+            HashAlgorithm::Sha3_256,
+            HashAlgorithm::Sha3_384,
+            HashAlgorithm::Sha3_512,
+            #[cfg(feature = "legacy")]
+            HashAlgorithm::Md5,
+            #[cfg(feature = "legacy")]
+            HashAlgorithm::Ripemd160,
+        ];
+
+        // Deterministic payload long enough to cross every hash block size
+        // (64B SHA-1/SHA-256/MD5/RIPEMD-160, 72B SHA3-512, 104B SHA3-384,
+        // 128B SHA-384/SHA-512, 136B SHA3-256, 144B SHA3-224).
+        let payload: Vec<u8> = (0..600usize)
+            .map(|i| ((i * 31 + 17) & 0xff) as u8)
+            .collect();
+        let chunk_sizes = [0usize, 1, 63, 2, 64, 71, 73, 104, 127, 95];
+        assert_eq!(chunk_sizes.iter().sum::<usize>(), payload.len());
+
+        for &algo in algorithms {
+            // Empty input (no updates).
+            let empty_expected = digest(algo, b"").unwrap();
+            let empty_boxed = new_digest(algo).unwrap();
+            assert_eq!(empty_boxed.algorithm(), algo);
+            assert_eq!(empty_boxed.finalize().unwrap(), empty_expected);
+
+            let empty_ctx = DigestContext::new(algo).unwrap();
+            assert_eq!(empty_ctx.algorithm(), algo);
+            assert_eq!(empty_ctx.finalize().unwrap(), empty_expected);
+
+            // Empty input via explicit empty update.
+            let mut empty_updated = DigestContext::new(algo).unwrap();
+            empty_updated.update(b"");
+            assert_eq!(empty_updated.finalize().unwrap(), empty_expected);
+
+            // Multi-block chunked input crossing block boundaries.
+            let one_shot = digest(algo, &payload).unwrap();
+            let mut boxed = new_digest(algo).unwrap();
+            let mut ctx = DigestContext::new(algo).unwrap();
+            assert_eq!(ctx.algorithm(), algo);
+
+            let mut offset = 0;
+            for &len in &chunk_sizes {
+                let chunk = &payload[offset..offset + len];
+                boxed.update(chunk);
+                ctx.update(chunk);
+                offset += len;
+            }
+            assert_eq!(offset, payload.len());
+            assert_eq!(ctx.algorithm(), algo);
+            assert_eq!(boxed.finalize().unwrap(), one_shot);
+            assert_eq!(ctx.finalize().unwrap(), one_shot);
+        }
+    }
+
     #[test]
     fn constant_time_eq_rejects_length_mismatch() {
         let expected = [0xABu8; 32];

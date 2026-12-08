@@ -43,6 +43,12 @@ fn digest_hmac_streaming_and_rng_known_answers() {
     stream.update(b"bc");
     assert_eq!(stream.finalize().unwrap(), expected);
 
+    let mut ctx = kryptering::digest::DigestContext::new(HashAlgorithm::Sha256).unwrap();
+    assert_eq!(ctx.algorithm(), HashAlgorithm::Sha256);
+    ctx.update(b"a");
+    ctx.update(b"bc");
+    assert_eq!(ctx.finalize().unwrap(), expected);
+
     let mac = kryptering::digest::compute_hmac(
         HashAlgorithm::Sha256,
         b"key",
@@ -61,6 +67,64 @@ fn digest_hmac_streaming_and_rng_known_answers() {
         first, second,
         "two provider RNG outputs unexpectedly matched"
     );
+}
+
+/// Verify the public `DigestContext` matches one-shot `digest()` and boxed
+/// `new_digest()` for every algorithm advertised by `supports()`, and refuses
+/// unsupported or policy-disallowed hashes with `UnsupportedAlgorithm`.
+#[test]
+fn digest_context_matches_streaming_and_enforces_provider_policy() {
+    kryptering::initialize_backend().expect("provider initialization");
+
+    let algorithms: &[HashAlgorithm] = &[
+        HashAlgorithm::Sha1,
+        HashAlgorithm::Sha224,
+        HashAlgorithm::Sha256,
+        HashAlgorithm::Sha384,
+        HashAlgorithm::Sha512,
+        HashAlgorithm::Sha3_224,
+        HashAlgorithm::Sha3_256,
+        HashAlgorithm::Sha3_384,
+        HashAlgorithm::Sha3_512,
+        #[cfg(feature = "legacy")]
+        HashAlgorithm::Md5,
+        #[cfg(feature = "legacy")]
+        HashAlgorithm::Ripemd160,
+    ];
+
+    let payload: Vec<u8> = (0..600usize).map(|i| ((i * 29 + 7) & 0xff) as u8).collect();
+    let chunk_sizes = [0usize, 1, 63, 2, 64, 71, 73, 104, 127, 95];
+    assert_eq!(chunk_sizes.iter().sum::<usize>(), payload.len());
+
+    for &algo in algorithms {
+        let operation = Operation::Digest(algo);
+        if !kryptering::supports(operation).unwrap() {
+            assert_refused(kryptering::digest::DigestContext::new(algo), operation);
+            continue;
+        }
+
+        // Empty input.
+        let empty_expected = kryptering::digest::digest(algo, b"").unwrap();
+        let empty_ctx = kryptering::digest::DigestContext::new(algo).unwrap();
+        assert_eq!(empty_ctx.algorithm(), algo);
+        assert_eq!(empty_ctx.finalize().unwrap(), empty_expected);
+
+        // Multi-block chunked input.
+        let one_shot = kryptering::digest::digest(algo, &payload).unwrap();
+        let mut boxed = kryptering::digest::new_digest(algo).unwrap();
+        let mut ctx = kryptering::digest::DigestContext::new(algo).unwrap();
+        assert_eq!(ctx.algorithm(), algo);
+
+        let mut offset = 0;
+        for &len in &chunk_sizes {
+            let chunk = &payload[offset..offset + len];
+            boxed.update(chunk);
+            ctx.update(chunk);
+            offset += len;
+        }
+        assert_eq!(boxed.finalize().unwrap(), one_shot);
+        assert_eq!(ctx.finalize().unwrap(), one_shot);
+    }
 }
 
 #[test]
