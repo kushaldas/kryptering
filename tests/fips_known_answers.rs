@@ -222,3 +222,73 @@ fn fips_provider_refuses_non_nist_curves() {
         }
     }
 }
+
+/// `DigestContext` accepts FIPS-approved SHA-2 hashes with empty and
+/// multi-block chunked inputs and refuses FIPS-disallowed hashes.
+#[test]
+fn fips_provider_digest_context_matches_kat_and_rejects_disallowed_hashes() {
+    use kryptering::Operation;
+    kryptering::initialize_backend().expect("FIPS provider initialization");
+
+    let mut kat_ctx = kryptering::digest::DigestContext::new(HashAlgorithm::Sha256).unwrap();
+    assert_eq!(kat_ctx.algorithm(), HashAlgorithm::Sha256);
+    kat_ctx.update(b"a");
+    kat_ctx.update(b"bc");
+    assert_eq!(
+        kat_ctx.finalize().unwrap(),
+        decode("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+    );
+
+    let payload: Vec<u8> = (0..512usize)
+        .map(|i| ((i * 31 + 17) & 0xff) as u8)
+        .collect();
+    for algo in [
+        HashAlgorithm::Sha224,
+        HashAlgorithm::Sha256,
+        HashAlgorithm::Sha384,
+        HashAlgorithm::Sha512,
+    ] {
+        let empty_ctx = kryptering::digest::DigestContext::new(algo).unwrap();
+        assert_eq!(empty_ctx.algorithm(), algo);
+        assert_eq!(
+            empty_ctx.finalize().unwrap(),
+            kryptering::digest::digest(algo, b"").unwrap()
+        );
+
+        let mut ctx = kryptering::digest::DigestContext::new(algo).unwrap();
+        for chunk in [
+            &payload[..1],
+            &payload[1..64],
+            &payload[64..193],
+            &payload[193..],
+        ] {
+            ctx.update(chunk);
+        }
+        assert_eq!(
+            ctx.finalize().unwrap(),
+            kryptering::digest::digest(algo, &payload).unwrap()
+        );
+    }
+
+    let disallowed: &[HashAlgorithm] = &[
+        HashAlgorithm::Sha1,
+        HashAlgorithm::Sha3_224,
+        HashAlgorithm::Sha3_256,
+        HashAlgorithm::Sha3_384,
+        HashAlgorithm::Sha3_512,
+        #[cfg(feature = "legacy")]
+        HashAlgorithm::Md5,
+        #[cfg(feature = "legacy")]
+        HashAlgorithm::Ripemd160,
+    ];
+
+    for &algo in disallowed {
+        match kryptering::digest::DigestContext::new(algo) {
+            Err(kryptering::Error::UnsupportedAlgorithm {
+                operation: actual, ..
+            }) => assert_eq!(actual, Operation::Digest(algo)),
+            Err(other) => panic!("expected refusal of {algo:?}, got {other:?}"),
+            Ok(_) => panic!("DigestContext::new({algo:?}) was accepted under FIPS"),
+        }
+    }
+}

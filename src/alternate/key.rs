@@ -1,6 +1,6 @@
 //! Provider-neutral opaque software keys for AWS-LC.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use zeroize::Zeroizing;
 
@@ -13,6 +13,9 @@ struct KeyMaterial {
     private: Option<Zeroizing<Vec<u8>>>,
     public: Vec<u8>,
     dh_parameters: Option<DhParameters>,
+    rsa_modulus_bits: Option<usize>,
+    cached_rsa_pair: OnceLock<aws_lc_rs::signature::RsaKeyPair>,
+    cached_ed25519_pair: OnceLock<aws_lc_rs::signature::Ed25519KeyPair>,
 }
 
 /// Shared opaque key handle.
@@ -44,18 +47,70 @@ impl SoftwareKey {
         (!self.0.public.is_empty()).then_some(&self.0.public)
     }
 
+    pub(crate) fn rsa_modulus_bits(&self) -> Option<usize> {
+        self.0.rsa_modulus_bits
+    }
+
+    pub(crate) fn rsa_key_pair(&self) -> Result<&aws_lc_rs::signature::RsaKeyPair> {
+        if let Some(pair) = self.0.cached_rsa_pair.get() {
+            return Ok(pair);
+        }
+        let private_der = self
+            .private_der()
+            .ok_or_else(|| Error::Key("private key material is missing".into()))?;
+        let pair = aws_lc_rs::signature::RsaKeyPair::from_pkcs8(private_der)
+            .map_err(|e| Error::Key(format!("AWS-LC RSA private import failed: {e}")))?;
+        let _ = self.0.cached_rsa_pair.set(pair);
+        Ok(self
+            .0
+            .cached_rsa_pair
+            .get()
+            .expect("cached RSA key pair initialized"))
+    }
+
+    pub(crate) fn ed25519_key_pair(&self) -> Result<&aws_lc_rs::signature::Ed25519KeyPair> {
+        if let Some(pair) = self.0.cached_ed25519_pair.get() {
+            return Ok(pair);
+        }
+        let private_der = self
+            .private_der()
+            .ok_or_else(|| Error::Key("private key material is missing".into()))?;
+        let pair = aws_lc_rs::signature::Ed25519KeyPair::from_pkcs8(private_der)
+            .map_err(|e| Error::Key(format!("AWS-LC Ed25519 private import failed: {e}")))?;
+        let _ = self.0.cached_ed25519_pair.set(pair);
+        Ok(self
+            .0
+            .cached_ed25519_pair
+            .get()
+            .expect("cached Ed25519 key pair initialized"))
+    }
+
     pub fn from_pkcs8_der(algorithm: KeyAlgorithm, der: &[u8]) -> Result<Self> {
         require_supported(Operation::KeyImport(algorithm))?;
         if der.is_empty() {
             return Err(Error::Key("empty PKCS#8 input".into()));
         }
-        let public = public_from_private(algorithm, der)?;
+        let (public, rsa_pair, ed25519_pair) = public_from_private(algorithm, der)?;
         enforce_key_strength(algorithm, &public)?;
+        let rsa_modulus_bits = (algorithm == KeyAlgorithm::Rsa)
+            .then(|| rsa_spki_modulus_bits(&public))
+            .flatten();
+        let cached_rsa_pair = OnceLock::new();
+        if let Some(pair) = rsa_pair {
+            let _ = cached_rsa_pair.set(pair);
+        }
+        let cached_ed25519_pair = OnceLock::new();
+        if let Some(pair) = ed25519_pair {
+            let _ = cached_ed25519_pair.set(pair);
+        }
         Ok(Self(Arc::new(KeyMaterial {
             algorithm,
             private: Some(Zeroizing::new(der.to_vec())),
             public,
             dh_parameters: None,
+            rsa_modulus_bits,
+            cached_rsa_pair,
+            cached_ed25519_pair,
         })))
     }
 
@@ -66,11 +121,17 @@ impl SoftwareKey {
         }
         enforce_key_strength(algorithm, der)?;
         validate_public(algorithm, der)?;
+        let rsa_modulus_bits = (algorithm == KeyAlgorithm::Rsa)
+            .then(|| rsa_spki_modulus_bits(der))
+            .flatten();
         Ok(Self(Arc::new(KeyMaterial {
             algorithm,
             private: None,
             public: der.to_vec(),
             dh_parameters: None,
+            rsa_modulus_bits,
+            cached_rsa_pair: OnceLock::new(),
+            cached_ed25519_pair: OnceLock::new(),
         })))
     }
 
@@ -103,6 +164,9 @@ impl SoftwareKey {
             private: Some(Zeroizing::new(bytes.to_vec())),
             public: Vec::new(),
             dh_parameters: None,
+            rsa_modulus_bits: None,
+            cached_rsa_pair: OnceLock::new(),
+            cached_ed25519_pair: OnceLock::new(),
         })))
     }
 
@@ -128,6 +192,9 @@ impl SoftwareKey {
             private: private.map(|value| Zeroizing::new(value.to_vec())),
             public: public.to_vec(),
             dh_parameters: None,
+            rsa_modulus_bits: None,
+            cached_rsa_pair: OnceLock::new(),
+            cached_ed25519_pair: OnceLock::new(),
         })))
     }
 
@@ -163,6 +230,9 @@ impl SoftwareKey {
             private: private_der.map(|value| Zeroizing::new(value.to_vec())),
             public: public_der.to_vec(),
             dh_parameters: None,
+            rsa_modulus_bits: None,
+            cached_rsa_pair: OnceLock::new(),
+            cached_ed25519_pair: OnceLock::new(),
         })))
     }
 
@@ -295,7 +365,14 @@ fn validate_public(algorithm: KeyAlgorithm, public_der: &[u8]) -> Result<()> {
         .map_err(|err| Error::Key(format!("AWS-LC SPKI import failed: {err}")))
 }
 
-fn public_from_private(algorithm: KeyAlgorithm, private_der: &[u8]) -> Result<Vec<u8>> {
+fn public_from_private(
+    algorithm: KeyAlgorithm,
+    private_der: &[u8],
+) -> Result<(
+    Vec<u8>,
+    Option<aws_lc_rs::signature::RsaKeyPair>,
+    Option<aws_lc_rs::signature::Ed25519KeyPair>,
+)> {
     use aws_lc_rs::encoding::{AsDer, PublicKeyX509Der};
     use aws_lc_rs::signature::{self, KeyPair};
 
@@ -315,7 +392,8 @@ fn public_from_private(algorithm: KeyAlgorithm, private_der: &[u8]) -> Result<Ve
         KeyAlgorithm::Rsa => {
             let key = signature::RsaKeyPair::from_pkcs8(private_der)
                 .map_err(|err| Error::Key(format!("AWS-LC RSA PKCS#8 import failed: {err}")))?;
-            encode(&key)
+            let pub_der = encode(&key)?;
+            Ok((pub_der, Some(key), None))
         }
         KeyAlgorithm::Ec(crate::algorithm::EcCurve::P256) => {
             let key = signature::EcdsaKeyPair::from_private_key_der(
@@ -323,7 +401,7 @@ fn public_from_private(algorithm: KeyAlgorithm, private_der: &[u8]) -> Result<Ve
                 private_der,
             )
             .map_err(|err| Error::Key(format!("AWS-LC P-256 PKCS#8 import failed: {err}")))?;
-            encode(&key)
+            Ok((encode(&key)?, None, None))
         }
         KeyAlgorithm::Ec(crate::algorithm::EcCurve::P384) => {
             let key = signature::EcdsaKeyPair::from_private_key_der(
@@ -331,7 +409,7 @@ fn public_from_private(algorithm: KeyAlgorithm, private_der: &[u8]) -> Result<Ve
                 private_der,
             )
             .map_err(|err| Error::Key(format!("AWS-LC P-384 PKCS#8 import failed: {err}")))?;
-            encode(&key)
+            Ok((encode(&key)?, None, None))
         }
         KeyAlgorithm::Ec(crate::algorithm::EcCurve::P521) => {
             let key = signature::EcdsaKeyPair::from_private_key_der(
@@ -339,7 +417,7 @@ fn public_from_private(algorithm: KeyAlgorithm, private_der: &[u8]) -> Result<Ve
                 private_der,
             )
             .map_err(|err| Error::Key(format!("AWS-LC P-521 PKCS#8 import failed: {err}")))?;
-            encode(&key)
+            Ok((encode(&key)?, None, None))
         }
         KeyAlgorithm::Ec(crate::algorithm::EcCurve::Secp256k1) => {
             let key = signature::EcdsaKeyPair::from_private_key_der(
@@ -347,12 +425,13 @@ fn public_from_private(algorithm: KeyAlgorithm, private_der: &[u8]) -> Result<Ve
                 private_der,
             )
             .map_err(|err| Error::Key(format!("AWS-LC secp256k1 PKCS#8 import failed: {err}")))?;
-            encode(&key)
+            Ok((encode(&key)?, None, None))
         }
         KeyAlgorithm::Ed25519 => {
             let key = signature::Ed25519KeyPair::from_pkcs8(private_der)
                 .map_err(|err| Error::Key(format!("AWS-LC Ed25519 PKCS#8 import failed: {err}")))?;
-            encode(&key)
+            let pub_der = encode(&key)?;
+            Ok((pub_der, None, Some(key)))
         }
         _ => Err(Error::unsupported(
             Operation::KeyImport(algorithm),

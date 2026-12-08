@@ -10,6 +10,113 @@ pub trait DigestStream: Send {
     fn algorithm(&self) -> HashAlgorithm;
 }
 
+/// Concrete, unboxed streaming digest context.
+///
+/// Unlike [`new_digest`], this avoids heap allocation and dynamic dispatch on
+/// hot streaming paths (such as C14N -> digest pipelines) while exposing the
+/// exact same semantics and algorithm coverage.
+pub struct DigestContext {
+    inner: DigestContextInner,
+}
+
+enum DigestContextInner {
+    Sha1(sha1::Sha1),
+    Sha224(sha2::Sha224),
+    Sha256(sha2::Sha256),
+    Sha384(sha2::Sha384),
+    Sha512(sha2::Sha512),
+    Sha3_224(sha3::Sha3_224),
+    Sha3_256(sha3::Sha3_256),
+    Sha3_384(sha3::Sha3_384),
+    Sha3_512(sha3::Sha3_512),
+    #[cfg(feature = "legacy")]
+    Md5(md5::Md5),
+    #[cfg(feature = "legacy")]
+    Ripemd160(ripemd::Ripemd160),
+}
+
+impl DigestContext {
+    /// Create a new concrete streaming digest context for `algorithm`.
+    pub fn new(algorithm: HashAlgorithm) -> Result<Self> {
+        require_supported(Operation::Digest(algorithm))?;
+        let inner = match algorithm {
+            HashAlgorithm::Sha1 => DigestContextInner::Sha1(sha1::Sha1::new()),
+            HashAlgorithm::Sha224 => DigestContextInner::Sha224(sha2::Sha224::new()),
+            HashAlgorithm::Sha256 => DigestContextInner::Sha256(sha2::Sha256::new()),
+            HashAlgorithm::Sha384 => DigestContextInner::Sha384(sha2::Sha384::new()),
+            HashAlgorithm::Sha512 => DigestContextInner::Sha512(sha2::Sha512::new()),
+            HashAlgorithm::Sha3_224 => DigestContextInner::Sha3_224(sha3::Sha3_224::new()),
+            HashAlgorithm::Sha3_256 => DigestContextInner::Sha3_256(sha3::Sha3_256::new()),
+            HashAlgorithm::Sha3_384 => DigestContextInner::Sha3_384(sha3::Sha3_384::new()),
+            HashAlgorithm::Sha3_512 => DigestContextInner::Sha3_512(sha3::Sha3_512::new()),
+            #[cfg(feature = "legacy")]
+            HashAlgorithm::Md5 => DigestContextInner::Md5(md5::Md5::new()),
+            #[cfg(feature = "legacy")]
+            HashAlgorithm::Ripemd160 => DigestContextInner::Ripemd160(ripemd::Ripemd160::new()),
+        };
+        Ok(Self { inner })
+    }
+
+    /// Feed bytes into the digest.
+    #[inline]
+    pub fn update(&mut self, data: &[u8]) {
+        match &mut self.inner {
+            DigestContextInner::Sha256(h) => h.update(data),
+            DigestContextInner::Sha1(h) => h.update(data),
+            DigestContextInner::Sha384(h) => h.update(data),
+            DigestContextInner::Sha512(h) => h.update(data),
+            DigestContextInner::Sha224(h) => h.update(data),
+            DigestContextInner::Sha3_224(h) => h.update(data),
+            DigestContextInner::Sha3_256(h) => h.update(data),
+            DigestContextInner::Sha3_384(h) => h.update(data),
+            DigestContextInner::Sha3_512(h) => h.update(data),
+            #[cfg(feature = "legacy")]
+            DigestContextInner::Md5(h) => h.update(data),
+            #[cfg(feature = "legacy")]
+            DigestContextInner::Ripemd160(h) => h.update(data),
+        }
+    }
+
+    /// Finalize and return the digest bytes.
+    pub fn finalize(self) -> Result<Vec<u8>> {
+        Ok(match self.inner {
+            DigestContextInner::Sha256(h) => h.finalize().to_vec(),
+            DigestContextInner::Sha1(h) => h.finalize().to_vec(),
+            DigestContextInner::Sha384(h) => h.finalize().to_vec(),
+            DigestContextInner::Sha512(h) => h.finalize().to_vec(),
+            DigestContextInner::Sha224(h) => h.finalize().to_vec(),
+            DigestContextInner::Sha3_224(h) => h.finalize().to_vec(),
+            DigestContextInner::Sha3_256(h) => h.finalize().to_vec(),
+            DigestContextInner::Sha3_384(h) => h.finalize().to_vec(),
+            DigestContextInner::Sha3_512(h) => h.finalize().to_vec(),
+            #[cfg(feature = "legacy")]
+            DigestContextInner::Md5(h) => h.finalize().to_vec(),
+            #[cfg(feature = "legacy")]
+            DigestContextInner::Ripemd160(h) => h.finalize().to_vec(),
+        })
+    }
+
+    /// Return the configured hash algorithm.
+    #[inline]
+    pub fn algorithm(&self) -> HashAlgorithm {
+        match &self.inner {
+            DigestContextInner::Sha1(_) => HashAlgorithm::Sha1,
+            DigestContextInner::Sha224(_) => HashAlgorithm::Sha224,
+            DigestContextInner::Sha256(_) => HashAlgorithm::Sha256,
+            DigestContextInner::Sha384(_) => HashAlgorithm::Sha384,
+            DigestContextInner::Sha512(_) => HashAlgorithm::Sha512,
+            DigestContextInner::Sha3_224(_) => HashAlgorithm::Sha3_224,
+            DigestContextInner::Sha3_256(_) => HashAlgorithm::Sha3_256,
+            DigestContextInner::Sha3_384(_) => HashAlgorithm::Sha3_384,
+            DigestContextInner::Sha3_512(_) => HashAlgorithm::Sha3_512,
+            #[cfg(feature = "legacy")]
+            DigestContextInner::Md5(_) => HashAlgorithm::Md5,
+            #[cfg(feature = "legacy")]
+            DigestContextInner::Ripemd160(_) => HashAlgorithm::Ripemd160,
+        }
+    }
+}
+
 /// Create a streaming digest for the given algorithm.
 pub fn new_digest(algorithm: HashAlgorithm) -> Result<Box<dyn DigestStream>> {
     require_supported(Operation::Digest(algorithm))?;
@@ -330,6 +437,73 @@ mod tests {
         let result = hasher.finalize().unwrap();
         let expected = digest(HashAlgorithm::Sha256, b"hello").unwrap();
         assert_eq!(result, expected);
+    }
+
+    /// Verify RustCrypto's unboxed `DigestContext` matches one-shot `digest()`
+    /// and boxed `new_digest()` across every enabled algorithm (including
+    /// `legacy` hashes), covering empty inputs, multi-block chunked inputs
+    /// crossing every hash block size, and `algorithm()` reporting.
+    #[test]
+    fn digest_context_matches_boxed_and_one_shot_for_all_algorithms() {
+        let algorithms: &[HashAlgorithm] = &[
+            HashAlgorithm::Sha1,
+            HashAlgorithm::Sha224,
+            HashAlgorithm::Sha256,
+            HashAlgorithm::Sha384,
+            HashAlgorithm::Sha512,
+            HashAlgorithm::Sha3_224,
+            HashAlgorithm::Sha3_256,
+            HashAlgorithm::Sha3_384,
+            HashAlgorithm::Sha3_512,
+            #[cfg(feature = "legacy")]
+            HashAlgorithm::Md5,
+            #[cfg(feature = "legacy")]
+            HashAlgorithm::Ripemd160,
+        ];
+
+        // Deterministic payload long enough to cross every hash block size
+        // (64B SHA-1/SHA-256/MD5/RIPEMD-160, 72B SHA3-512, 104B SHA3-384,
+        // 128B SHA-384/SHA-512, 136B SHA3-256, 144B SHA3-224).
+        let payload: Vec<u8> = (0..600usize)
+            .map(|i| ((i * 31 + 17) & 0xff) as u8)
+            .collect();
+        let chunk_sizes = [0usize, 1, 63, 2, 64, 71, 73, 104, 127, 95];
+        assert_eq!(chunk_sizes.iter().sum::<usize>(), payload.len());
+
+        for &algo in algorithms {
+            // Empty input (no updates).
+            let empty_expected = digest(algo, b"").unwrap();
+            let empty_boxed = new_digest(algo).unwrap();
+            assert_eq!(empty_boxed.algorithm(), algo);
+            assert_eq!(empty_boxed.finalize().unwrap(), empty_expected);
+
+            let empty_ctx = DigestContext::new(algo).unwrap();
+            assert_eq!(empty_ctx.algorithm(), algo);
+            assert_eq!(empty_ctx.finalize().unwrap(), empty_expected);
+
+            // Empty input via explicit empty update.
+            let mut empty_updated = DigestContext::new(algo).unwrap();
+            empty_updated.update(b"");
+            assert_eq!(empty_updated.finalize().unwrap(), empty_expected);
+
+            // Multi-block chunked input crossing block boundaries.
+            let one_shot = digest(algo, &payload).unwrap();
+            let mut boxed = new_digest(algo).unwrap();
+            let mut ctx = DigestContext::new(algo).unwrap();
+            assert_eq!(ctx.algorithm(), algo);
+
+            let mut offset = 0;
+            for &len in &chunk_sizes {
+                let chunk = &payload[offset..offset + len];
+                boxed.update(chunk);
+                ctx.update(chunk);
+                offset += len;
+            }
+            assert_eq!(offset, payload.len());
+            assert_eq!(ctx.algorithm(), algo);
+            assert_eq!(boxed.finalize().unwrap(), one_shot);
+            assert_eq!(ctx.finalize().unwrap(), one_shot);
+        }
     }
 
     #[test]

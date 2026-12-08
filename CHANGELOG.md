@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.8.1 - [2026-12-08]
+
+### Performance
+
+- Add concrete unboxed `DigestContext` for both the `rustcrypto` and `aws-lc`
+  backends so streaming callers avoid heap boxing and virtual dispatch on
+  digest updates.
+- Eliminate per-operation `RsaPrivateKey` / `RsaPublicKey` cloning in
+  `software::sign` by invoking PKCS#1 v1.5 and PSS signing/verification
+  directly on borrowed keys.
+- Cache parsed `RsaKeyPair`, `Ed25519KeyPair`, and RSA modulus bit length in
+  `aws-lc` `KeyMaterial` via `OnceLock`, avoiding repeated PKCS#8/SPKI
+  decoding on every sign or verify call.
+
 ## 0.8.0 - [2026-12-03]
 
 ### Added
