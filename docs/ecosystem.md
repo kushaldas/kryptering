@@ -1,6 +1,6 @@
 # Dependency ecosystem status
 
-**Last reviewed:** 2026-11-09
+**Last reviewed:** 2026-12-09 (previous: 2026-11-09)
 **Tool:** `cargo outdated --depth 1` against the top-level `Cargo.toml`
 **Scope:** all direct dependencies, plus compatible transitive updates and `cargo audit`.
 
@@ -36,8 +36,8 @@ The exact Ed448/X448 prerelease pins are still the latest published releases.
 | `hmac 0.13.0` | `digest = 0.11.2`; `Hmac<D: EagerHash>` |
 | `hkdf 0.13.0` | uses HMAC and its `EagerHash` bound |
 | `dsa 0.7.0` | `digest = 0.11`; signing uses eager hash cores |
-| `slh-dsa 0.2.0-rc.5` | `sha3 = 0.11` |
-| `ml-kem 0.3.4` | `sha3 = 0.12` internally |
+| `slh-dsa 0.2.0` | `sha3 = 0.11` |
+| `ml-kem 0.3.7` | `sha3 = 0.12` internally |
 
 Revisit the direct SHA-3 bump when these consumers support the new hash
 implementation. No probe was needed: the upstream type bounds and removed
@@ -46,6 +46,25 @@ exports establish the blocker.
 Deliberately removed: `rand` (replaced by `getrandom::SysRng` everywhere),
 `generic-array` (gone with digest 0.10), the unused provider-neutral
 `pkcs8 0.10` dependency, and the `pkcs8-pq` alias (now plain `pkcs8 0.11`).
+
+### Updates applied on 2026-12-09 (release 0.8.2)
+
+- Direct dependencies: `slh-dsa` `0.2.0-rc.5 -> 0.2.0` (stable), `ml-kem`
+  `0.3.4 -> 0.3.7`, `crypto-bigint` `0.7.11 -> 0.7.12`, `getrandom`
+  `0.4.3 -> 0.4.4`, `rustls` `0.23.47 -> 0.23.48`; manifest floor bumps for
+  `ml-dsa` (`0.1.2`) and `aws-lc-rs` (`1.19`).
+- Lockfile patches via `cargo update`: `block-buffer` `0.12.1 -> 0.12.2`,
+  `cc` `1.12.0 -> 1.13.0`, `ctutils` `0.4.8 -> 0.4.9`, `find-msvc-tools`
+  `0.1.16 -> 0.1.17`, `memchr` `2.8.3 -> 2.8.4`, `module-lattice`
+  `0.2.4 -> 0.2.6`, `r-efi` `6.0.0 -> 7.2.0`, `rustc-hash` `2.1.3 -> 2.1.4`,
+  `serde` / `serde_core` / `serde_derive` `1.0.229 -> 1.0.230` (resolving
+  yanked-crate audit warnings).
+- Verification: `cargo audit --deny warnings` clean (0 vulnerabilities, 0
+  warnings, 154 packages, advisory DB `35cac1c5`); `cargo test --locked --lib
+  --features legacy,post-quantum` (198 passed); AWS-LC `--no-default-features
+  --features aws-lc,legacy,post-quantum,pkcs11` (52 passed); clippy on both
+  feature sets, `cargo +1.88.0 check --locked --features legacy,post-quantum`,
+  and `cargo fmt --all -- --check` all pass.
 
 ---
 
