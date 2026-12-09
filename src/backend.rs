@@ -906,6 +906,9 @@ pub fn build_tls_client_config(roots: rustls::RootCertStore) -> Result<AttestedT
     let provider = {
         #[cfg(feature = "tls-ring")]
         {
+            // rustls 0.23.48 deprecated ring::default_provider (no PQ key exchange),
+            // but callers selecting the explicit `tls-ring` feature expect the ring provider.
+            #[allow(deprecated)]
             rustls::crypto::ring::default_provider()
         }
         #[cfg(feature = "tls-aws-lc")]

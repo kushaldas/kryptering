@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.8.2 - [2026-12-09]
+
+### Changed
+
+- Upgrade `slh-dsa` from `0.2.0-rc.5` to stable `0.2.0`.
+- Update `ml-kem` (`0.3.4 -> 0.3.7`), `ml-dsa` (`0.1.2`), `crypto-bigint`
+  (`0.7.11 -> 0.7.12`), `aws-lc-rs` (`1.19`), `rustls` (`0.23.47 -> 0.23.48`),
+  and other Rust 1.88-compatible lockfile dependencies, including replacing the
+  yanked `serde` / `serde_core` / `serde_derive` `1.0.229` releases with
+  `1.0.230`.
+
 ## 0.8.1 - [2026-12-08]
 
 ### Performance
