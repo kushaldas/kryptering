@@ -1397,12 +1397,21 @@ mod tests {
         fn open_sibling(&self, slot: u64) -> std::result::Result<MockSession, SiblingError> {
             self.open_sibling_calls.fetch_add(1, Ordering::SeqCst);
             let limit = self.sibling_limit.load(Ordering::SeqCst);
-            let prev = self
-                .open_sessions
-                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |cur| {
-                    (cur < limit).then_some(cur + 1)
-                })
-                .map_err(|_| SiblingError::SessionLimit)?;
+            let mut cur = self.open_sessions.load(Ordering::SeqCst);
+            let prev = loop {
+                if cur >= limit {
+                    return Err(SiblingError::SessionLimit);
+                }
+                match self.open_sessions.compare_exchange_weak(
+                    cur,
+                    cur + 1,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                ) {
+                    Ok(prev) => break prev,
+                    Err(actual) => cur = actual,
+                }
+            };
             self.record_open_sessions(prev + 1);
             let session = MockSession {
                 epoch: self.epoch.load(Ordering::SeqCst),
