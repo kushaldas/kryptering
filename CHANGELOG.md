@@ -11,6 +11,13 @@
   left-padding P-521 digests to 66 bytes caused `ecdsa` to right-shift the
   hash by 7 bits, producing invalid P-521 signatures and rejecting valid
   external P-521 signatures.
+- **Security: rotate affected P-521 keys before further signing.** Keys used
+   by the previous RustCrypto backend with resolved `ecdsa 0.17.0` were used
+   to deterministically sign 66-byte padded digests, matching
+   [upstream's key-rotation warning](https://github.com/RustCrypto/signatures/blob/ecdsa/v0.17.1/ecdsa/README.md)
+   about potential private-key recovery. Stop all old signers, upgrade every
+   signer sharing the key, replace or revoke affected signing credentials,
+   and resume signing with a fresh key.
 - Add cross-implementation P-521 signing and verification interoperability
   tests in `tests/provider_baseline.rs` against standard `p521::ecdsa`.
 
