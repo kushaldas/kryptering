@@ -71,14 +71,6 @@ enum OpError {
     Terminal(Error),
 }
 
-impl OpError {
-    fn into_error(self) -> Error {
-        match self {
-            Self::SessionClass(e) | Self::Terminal(e) => e,
-        }
-    }
-}
-
 /// Failure modes when opening an additional sibling session in an active epoch.
 enum SiblingError {
     /// Token reached its open-session limit (`CKR_SESSION_COUNT`).
@@ -263,6 +255,11 @@ struct PoolState<Sl, S, H> {
     in_flight: usize,
     /// Subset of `in_flight` currently inside `open_sibling`.
     opening_siblings: usize,
+    /// Idle sessions drained from the pool whose `C_CloseSession` drops are
+    /// still running outside the pool lock. `run_recovery` waits for both
+    /// `in_flight` and `closing_sessions` to reach zero before calling
+    /// `C_Login`.
+    closing_sessions: usize,
     /// Dynamic cap lowered if the token returns `CKR_SESSION_COUNT`, reset to
     /// `max_sessions` after recovery.
     effective_max_sessions: usize,
@@ -306,6 +303,7 @@ impl<'a, B: PoolBackend> RecoveryGuard<'a, B> {
     ) -> Result<CachedSession<B::Session, B::KeyHandle>> {
         self.armed = false;
         let mut guard = self.core.lock_state()?;
+        debug_assert_eq!(guard.closing_sessions, 0);
         guard.status = PoolStatus::Active {
             generation: self.target_generation,
             slot,
@@ -444,6 +442,48 @@ impl<B: PoolBackend> Drop for CheckedOutSession<'_, B> {
     }
 }
 
+/// RAII guard for drained idle sessions being closed outside the pool lock.
+///
+/// Tracks `PoolState::closing_sessions` across the `C_CloseSession` drops so
+/// `run_recovery` cannot call `C_Login` while drained idle sessions are still
+/// open, and releases the count even if a session's `Drop` impl panics.
+struct ClosingSessionsGuard<'a, B: PoolBackend> {
+    core: &'a PoolCore<B>,
+    sessions: Vec<CachedSession<B::Session, B::KeyHandle>>,
+}
+
+impl<'a, B: PoolBackend> ClosingSessionsGuard<'a, B> {
+    fn new(core: &'a PoolCore<B>, sessions: Vec<CachedSession<B::Session, B::KeyHandle>>) -> Self {
+        Self { core, sessions }
+    }
+}
+
+impl<B: PoolBackend> Drop for ClosingSessionsGuard<'_, B> {
+    fn drop(&mut self) {
+        let count = self.sessions.len();
+        if count == 0 {
+            return;
+        }
+        struct Release<'a, B: PoolBackend> {
+            core: &'a PoolCore<B>,
+            count: usize,
+        }
+        impl<B: PoolBackend> Drop for Release<'_, B> {
+            fn drop(&mut self) {
+                if let Ok(mut guard) = self.core.state.lock() {
+                    guard.closing_sessions = guard.closing_sessions.saturating_sub(self.count);
+                    self.core.condvar.notify_all();
+                }
+            }
+        }
+        let _release = Release {
+            core: self.core,
+            count,
+        };
+        self.sessions.clear();
+    }
+}
+
 enum FailureAction<S, H> {
     RetryWith(CachedSession<S, H>),
     RetryCheckout,
@@ -472,6 +512,7 @@ impl<B: PoolBackend> PoolCore<B> {
                 idle,
                 in_flight: 0,
                 opening_siblings: 0,
+                closing_sessions: 0,
                 effective_max_sessions: max_sessions,
                 last_recovery: None,
             }),
@@ -491,24 +532,55 @@ impl<B: PoolBackend> PoolCore<B> {
             .map_err(|e| Error::Pkcs11(format!("pool lock poisoned: {e}")))
     }
 
-    /// Eagerly validate that `key` exists and passes curve policy on an
-    /// authenticated session, caching its handle on that session.
-    fn validate_key_eager(&self, key: &KeySpec) -> Result<()> {
+    fn run_with_recovery<T>(
+        &self,
+        mut op: impl FnMut(
+            &mut CachedSession<B::Session, B::KeyHandle>,
+        ) -> std::result::Result<T, OpError>,
+        exhausted_msg: &'static str,
+    ) -> Result<T> {
         let mut recovered = false;
-        let checked = self.checkout(&mut recovered)?;
-        let mut checked = CheckedOutSession::new(self, checked);
-        let res = self.ensure_key_handle(checked.entry_mut(), key);
-        match res {
-            Ok(_) => {
-                checked.return_healthy();
-                Ok(())
-            }
-            Err(op_err) => {
-                let err = op_err.into_error();
-                checked.return_healthy();
-                Err(err)
+        let mut pre_acquired: Option<CachedSession<B::Session, B::KeyHandle>> = None;
+
+        for _attempt in 0..2 {
+            let entry = match pre_acquired.take() {
+                Some(entry) => entry,
+                None => self.checkout(&mut recovered)?,
+            };
+            let mut checked = CheckedOutSession::new(self, entry);
+            match op(checked.entry_mut()) {
+                Ok(value) => {
+                    checked.return_healthy();
+                    return Ok(value);
+                }
+                Err(OpError::Terminal(err)) => {
+                    checked.return_healthy();
+                    return Err(err);
+                }
+                Err(OpError::SessionClass(err)) => {
+                    let failed_gen = checked.generation();
+                    let dead = checked.take_dead();
+                    match self.handle_session_failure(dead, failed_gen, err, &mut recovered)? {
+                        FailureAction::RetryWith(fresh) => pre_acquired = Some(fresh),
+                        FailureAction::RetryCheckout => {}
+                    }
+                }
             }
         }
+
+        Err(Error::Pkcs11(exhausted_msg.into()))
+    }
+
+    /// Eagerly validate that `key` exists and passes curve policy on an
+    /// authenticated session, caching its handle on that session.
+    ///
+    /// Performs at most one single-flight recovery cycle on session-class
+    /// failures and never returns a dead session to the idle pool.
+    fn validate_key_eager(&self, key: &KeySpec) -> Result<()> {
+        self.run_with_recovery(
+            |entry| self.ensure_key_handle(entry, key).map(|_| ()),
+            "PKCS#11 key lookup failed after bounded session recovery",
+        )
     }
 
     fn ensure_key_handle(
@@ -527,47 +599,14 @@ impl<B: PoolBackend> PoolCore<B> {
     /// Sign `prepared_data` with `key`, performing at most one single-flight
     /// recovery cycle if a session-class error occurs.
     fn sign(&self, key: &KeySpec, prepared_data: &[u8]) -> Result<Vec<u8>> {
-        let mut recovered = false;
-        let mut pre_acquired: Option<CachedSession<B::Session, B::KeyHandle>> = None;
-
-        for _attempt in 0..2 {
-            let entry = match pre_acquired.take() {
-                Some(entry) => entry,
-                None => self.checkout(&mut recovered)?,
-            };
-            let mut checked = CheckedOutSession::new(self, entry);
-            let op_result = match self.ensure_key_handle(checked.entry_mut(), key) {
-                Ok(handle) => {
-                    let entry = checked.entry_mut();
-                    self.backend
-                        .sign_with_key(&entry.session, handle, key, prepared_data)
-                }
-                Err(err) => Err(err),
-            };
-
-            match op_result {
-                Ok(signature) => {
-                    checked.return_healthy();
-                    return Ok(signature);
-                }
-                Err(OpError::Terminal(err)) => {
-                    checked.return_healthy();
-                    return Err(err);
-                }
-                Err(OpError::SessionClass(err)) => {
-                    let failed_gen = checked.generation();
-                    let dead = checked.take_dead();
-                    match self.handle_session_failure(dead, failed_gen, err, &mut recovered)? {
-                        FailureAction::RetryWith(fresh) => pre_acquired = Some(fresh),
-                        FailureAction::RetryCheckout => {}
-                    }
-                }
-            }
-        }
-
-        Err(Error::Pkcs11(
-            "PKCS#11 signing failed after bounded session recovery".into(),
-        ))
+        self.run_with_recovery(
+            |entry| {
+                let handle = self.ensure_key_handle(entry, key)?;
+                self.backend
+                    .sign_with_key(&entry.session, handle, key, prepared_data)
+            },
+            "PKCS#11 signing failed after bounded session recovery",
+        )
     }
 
     fn checkout(&self, recovered: &mut bool) -> Result<CachedSession<B::Session, B::KeyHandle>> {
@@ -595,7 +634,9 @@ impl<B: PoolBackend> PoolCore<B> {
                         if let Some(entry) = guard.idle.pop() {
                             guard.in_flight += 1;
                             Action::Got(entry)
-                        } else if guard.in_flight < guard.effective_max_sessions {
+                        } else if guard.in_flight + guard.closing_sessions
+                            < guard.effective_max_sessions
+                        {
                             guard.in_flight += 1;
                             guard.opening_siblings += 1;
                             Action::OpenSibling { generation, slot }
@@ -635,7 +676,7 @@ impl<B: PoolBackend> PoolCore<B> {
                     let mut guard = self.lock_state()?;
                     while matches!(guard.status, PoolStatus::Active { .. })
                         && guard.idle.is_empty()
-                        && guard.in_flight >= guard.effective_max_sessions
+                        && guard.in_flight + guard.closing_sessions >= guard.effective_max_sessions
                     {
                         guard = self.wait_state(guard)?;
                     }
@@ -670,9 +711,7 @@ impl<B: PoolBackend> PoolCore<B> {
                     target_generation,
                     old_idle,
                 } => {
-                    // Close idle sessions outside the pool lock.
-                    drop(old_idle);
-                    return self.run_recovery(target_generation);
+                    return self.run_recovery(target_generation, old_idle);
                 }
                 Action::OpenSibling { generation, slot } => {
                     let mut open_guard = SiblingOpenGuard::new(self);
@@ -729,7 +768,8 @@ impl<B: PoolBackend> PoolCore<B> {
                             self.condvar.notify_all();
                             while matches!(guard.status, PoolStatus::Active { .. })
                                 && guard.idle.is_empty()
-                                && guard.in_flight >= guard.effective_max_sessions
+                                && guard.in_flight + guard.closing_sessions
+                                    >= guard.effective_max_sessions
                             {
                                 guard = self.wait_state(guard)?;
                             }
@@ -868,7 +908,11 @@ impl<B: PoolBackend> PoolCore<B> {
                     if *recovered {
                         // Even though this call has spent its recovery budget,
                         // purge dead sessions so the next caller does not
-                        // waste a guaranteed-failing C_Sign round-trip.
+                        // waste a guaranteed-failing C_Sign round-trip. Track
+                        // drained idle sessions in `closing_sessions` so a
+                        // subsequent recovery waits for their C_CloseSession
+                        // drops to complete before calling C_Login.
+                        guard.closing_sessions += old_idle.len();
                         if guard.in_flight == 0 {
                             guard.status = PoolStatus::NeedsRecovery {
                                 failed_generation: generation,
@@ -899,7 +943,8 @@ impl<B: PoolBackend> PoolCore<B> {
 
         match decision {
             Decision::Fail { old_idle } => {
-                drop(old_idle);
+                let closing = ClosingSessionsGuard::new(self, old_idle);
+                drop(closing);
                 Err(err)
             }
             Decision::RetryCheckout => Ok(FailureAction::RetryCheckout),
@@ -927,8 +972,7 @@ impl<B: PoolBackend> PoolCore<B> {
                 target_generation,
                 old_idle,
             } => {
-                drop(old_idle);
-                let fresh = self.run_recovery(target_generation)?;
+                let fresh = self.run_recovery(target_generation, old_idle)?;
                 Ok(FailureAction::RetryWith(fresh))
             }
         }
@@ -937,15 +981,22 @@ impl<B: PoolBackend> PoolCore<B> {
     fn run_recovery(
         &self,
         target_generation: u64,
+        old_idle: Vec<CachedSession<B::Session, B::KeyHandle>>,
     ) -> Result<CachedSession<B::Session, B::KeyHandle>> {
         let rec_guard = RecoveryGuard::new(self, target_generation);
 
-        // Wait until every session from the previous generation has finished
-        // its C_CloseSession outside the lock, ensuring C_Login does not race
-        // with lingering pool sessions on the same token.
+        // Close idle sessions drained on entry to recovery outside the pool
+        // lock while `rec_guard` is armed so even a panic during drop wakes
+        // waiters instead of leaving the pool stuck in `Recovering`.
+        drop(old_idle);
+
+        // Wait until every session from the previous generation (both
+        // in-flight sessions and drained idle sessions being closed outside
+        // the lock) has finished its C_CloseSession, ensuring C_Login does not
+        // race with lingering pool sessions on the same token.
         {
             let mut guard = self.lock_state()?;
-            while guard.in_flight > 0 {
+            while guard.in_flight > 0 || guard.closing_sessions > 0 {
                 guard = self.wait_state(guard)?;
             }
         }
@@ -1204,14 +1255,22 @@ mod tests {
         }
     }
 
+    type DropHook = Arc<Mutex<Option<Arc<dyn Fn(u64) + Send + Sync>>>>;
+    type SignHook = Mutex<Option<Arc<dyn Fn(u64) -> Option<OpError> + Send + Sync>>>;
+
     struct MockSession {
         epoch: u64,
         slot: u64,
         open_counter: Arc<AtomicUsize>,
+        on_drop: DropHook,
     }
 
     impl Drop for MockSession {
         fn drop(&mut self) {
+            let hook = self.on_drop.lock().unwrap().clone();
+            if let Some(hook) = hook {
+                hook(self.epoch);
+            }
             self.open_counter.fetch_sub(1, Ordering::SeqCst);
         }
     }
@@ -1223,6 +1282,7 @@ mod tests {
         open_sibling_calls: AtomicUsize,
         sign_calls: AtomicUsize,
         open_sessions: Arc<AtomicUsize>,
+        max_open_sessions: AtomicUsize,
         epoch: AtomicU64,
         /// Minimum valid epoch; sessions with `session.epoch < valid_epoch`
         /// fail with a session-class error.
@@ -1231,6 +1291,8 @@ mod tests {
         fail_resolve_slot: AtomicBool,
         /// If true, `open_authenticated` fails with a transport error.
         fail_open_auth: AtomicBool,
+        /// If true, `find_and_validate_key` fails with a terminal error.
+        fail_find_terminal: AtomicBool,
         /// If true, `sign_with_key` always fails with a session-class error.
         always_fail_sign_session: AtomicBool,
         /// If true, `sign_with_key` fails with a terminal error (no recovery).
@@ -1242,6 +1304,11 @@ mod tests {
         assert_zero_open_on_auth: AtomicBool,
         /// Optional barrier inside `sign_with_key` to prove concurrent signing.
         sign_barrier: Option<Arc<Barrier>>,
+        /// Optional hook invoked inside `sign_with_key` before normal checks.
+        on_sign: SignHook,
+        /// Optional hook invoked inside `MockSession::drop` before decrementing
+        /// `open_sessions` (simulating a slow `C_CloseSession`).
+        on_session_drop: DropHook,
         /// If true, `open_authenticated` panics once to test panic recovery.
         panic_next_auth: AtomicBool,
     }
@@ -1255,17 +1322,25 @@ mod tests {
                 open_sibling_calls: AtomicUsize::new(0),
                 sign_calls: AtomicUsize::new(0),
                 open_sessions: Arc::new(AtomicUsize::new(0)),
+                max_open_sessions: AtomicUsize::new(0),
                 epoch: AtomicU64::new(0),
                 valid_epoch: AtomicU64::new(1),
                 fail_resolve_slot: AtomicBool::new(false),
                 fail_open_auth: AtomicBool::new(false),
+                fail_find_terminal: AtomicBool::new(false),
                 always_fail_sign_session: AtomicBool::new(false),
                 fail_sign_terminal: AtomicBool::new(false),
                 sibling_limit: AtomicUsize::new(usize::MAX),
                 assert_zero_open_on_auth: AtomicBool::new(true),
                 sign_barrier: None,
+                on_sign: Mutex::new(None),
+                on_session_drop: Arc::new(Mutex::new(None)),
                 panic_next_auth: AtomicBool::new(false),
             }
+        }
+
+        fn record_open_sessions(&self, count: usize) {
+            self.max_open_sessions.fetch_max(count, Ordering::SeqCst);
         }
 
         fn invalidate_all_sessions(&self) {
@@ -1309,33 +1384,39 @@ mod tests {
                 return Err(Error::Pkcs11("backend unreachable".into()));
             }
             let epoch = self.epoch.fetch_add(1, Ordering::SeqCst) + 1;
-            self.open_sessions.fetch_add(1, Ordering::SeqCst);
+            let open = self.open_sessions.fetch_add(1, Ordering::SeqCst) + 1;
+            self.record_open_sessions(open);
             Ok(MockSession {
                 epoch,
                 slot,
                 open_counter: Arc::clone(&self.open_sessions),
+                on_drop: Arc::clone(&self.on_session_drop),
             })
         }
 
         fn open_sibling(&self, slot: u64) -> std::result::Result<MockSession, SiblingError> {
             self.open_sibling_calls.fetch_add(1, Ordering::SeqCst);
             let limit = self.sibling_limit.load(Ordering::SeqCst);
-            let cur = self.open_sessions.load(Ordering::SeqCst);
-            if cur >= limit {
-                return Err(SiblingError::SessionLimit);
-            }
-            let epoch = self.epoch.load(Ordering::SeqCst);
-            if epoch < self.valid_epoch.load(Ordering::SeqCst) {
+            let prev = self
+                .open_sessions
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |cur| {
+                    (cur < limit).then_some(cur + 1)
+                })
+                .map_err(|_| SiblingError::SessionLimit)?;
+            self.record_open_sessions(prev + 1);
+            let session = MockSession {
+                epoch: self.epoch.load(Ordering::SeqCst),
+                slot,
+                open_counter: Arc::clone(&self.open_sessions),
+                on_drop: Arc::clone(&self.on_session_drop),
+            };
+            if session.epoch < self.valid_epoch.load(Ordering::SeqCst) {
+                // `session` drops here and releases the reserved quota.
                 return Err(SiblingError::SessionClass(Error::Pkcs11(
                     "sibling session not logged in".into(),
                 )));
             }
-            self.open_sessions.fetch_add(1, Ordering::SeqCst);
-            Ok(MockSession {
-                epoch,
-                slot,
-                open_counter: Arc::clone(&self.open_sessions),
-            })
+            Ok(session)
         }
 
         fn find_and_validate_key(
@@ -1346,6 +1427,11 @@ mod tests {
             if session.epoch < self.valid_epoch.load(Ordering::SeqCst) {
                 return Err(OpError::SessionClass(Error::Pkcs11(
                     "session dead during lookup".into(),
+                )));
+            }
+            if self.fail_find_terminal.load(Ordering::SeqCst) {
+                return Err(OpError::Terminal(Error::Pkcs11(
+                    "key not found on token".into(),
                 )));
             }
             Ok(session.slot * 100 + session.epoch)
@@ -1361,6 +1447,12 @@ mod tests {
             self.sign_calls.fetch_add(1, Ordering::SeqCst);
             if let Some(barrier) = &self.sign_barrier {
                 barrier.wait();
+            }
+            let hook = self.on_sign.lock().unwrap().clone();
+            if let Some(hook) = hook {
+                if let Some(err) = hook(session.epoch) {
+                    return Err(err);
+                }
             }
             if self.fail_sign_terminal.load(Ordering::SeqCst) {
                 return Err(OpError::Terminal(Error::Pkcs11("mechanism invalid".into())));
@@ -1612,6 +1704,168 @@ mod tests {
         });
 
         assert!(pool.backend.open_sessions.load(Ordering::SeqCst) <= 2);
+        assert!(pool.backend.max_open_sessions.load(Ordering::SeqCst) <= 2);
+    }
+
+    /// Regression: when a post-recovery failure drains an idle session and
+    /// transitions to `NeedsRecovery`, a subsequent recoverer must wait for
+    /// that drained idle session's `C_CloseSession` to finish before calling
+    /// `C_Login` (preventing `CKR_USER_ALREADY_LOGGED_IN`).
+    #[test]
+    fn recovery_waits_for_drained_idle_sessions_to_close_after_post_recovery_failure() {
+        let pool = Arc::new(PoolCore::new(MockBackend::new(), 4).unwrap());
+        let key = test_key();
+        pool.backend.invalidate_all_sessions();
+
+        let a_entered_sign = Arc::new(Barrier::new(2));
+        let a_proceed_sign = Arc::new(Barrier::new(2));
+        let paused_once = Arc::new(AtomicBool::new(false));
+        {
+            let entered = Arc::clone(&a_entered_sign);
+            let proceed = Arc::clone(&a_proceed_sign);
+            let paused = Arc::clone(&paused_once);
+            *pool.backend.on_sign.lock().unwrap() = Some(Arc::new(move |epoch| {
+                if epoch == 2 && !paused.swap(true, Ordering::SeqCst) {
+                    entered.wait();
+                    proceed.wait();
+                    return Some(OpError::SessionClass(Error::Pkcs11(
+                        "post-recovery session dead".into(),
+                    )));
+                }
+                None
+            }));
+        }
+
+        // Thread A encounters the invalidated epoch-1 session, recovers to
+        // epoch 2 (`recovered == true`), and pauses inside `sign_with_key`.
+        let pool_a = Arc::clone(&pool);
+        let key_a = key.clone();
+        let handle_a = std::thread::spawn(move || pool_a.sign(&key_a, b"from-a"));
+
+        a_entered_sign.wait();
+        assert_eq!(pool.backend.open_auth_calls.load(Ordering::SeqCst), 2);
+
+        // Open a second (sibling) epoch-2 session and return it to `idle`.
+        assert!(pool.sign(&key, b"from-b").is_ok());
+        assert_eq!(pool.lock_state().unwrap().idle.len(), 1);
+        assert_eq!(pool.backend.open_sessions.load(Ordering::SeqCst), 2);
+
+        // Hold the drained idle session mid-close (2nd drop in epoch 2; the
+        // 1st drop is Thread A's own dead session in `handle_session_failure`).
+        let epoch2_drops = Arc::new(AtomicUsize::new(0));
+        let idle_drop_started = Arc::new(Barrier::new(2));
+        let idle_drop_release = Arc::new(Barrier::new(2));
+        {
+            let drops = Arc::clone(&epoch2_drops);
+            let started = Arc::clone(&idle_drop_started);
+            let release = Arc::clone(&idle_drop_release);
+            *pool.backend.on_session_drop.lock().unwrap() = Some(Arc::new(move |epoch| {
+                if epoch == 2 && drops.fetch_add(1, Ordering::SeqCst) == 1 {
+                    started.wait();
+                    release.wait();
+                }
+            }));
+        }
+
+        // Let Thread A fail post-recovery, publish `NeedsRecovery`, and block
+        // while closing the drained idle session outside the pool lock.
+        a_proceed_sign.wait();
+        idle_drop_started.wait();
+
+        // Thread C enters recovery while the drained idle session is still open.
+        let pool_c = Arc::clone(&pool);
+        let key_c = key.clone();
+        let handle_c = std::thread::spawn(move || pool_c.sign(&key_c, b"from-c"));
+
+        while !matches!(
+            pool.lock_state().unwrap().status,
+            PoolStatus::Recovering {
+                target_generation: 3
+            }
+        ) {
+            std::thread::yield_now();
+        }
+        // Give Thread C time to attempt `open_authenticated` if the barrier
+        // were missing; `assert_zero_open_on_auth` would panic immediately.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert_eq!(
+            pool.backend.open_auth_calls.load(Ordering::SeqCst),
+            2,
+            "recovery must not call C_Login while drained idle sessions are still closing"
+        );
+        assert_eq!(pool.backend.open_sessions.load(Ordering::SeqCst), 1);
+        assert_eq!(pool.lock_state().unwrap().closing_sessions, 1);
+
+        // Finish closing the idle session so Thread C can proceed safely.
+        idle_drop_release.wait();
+
+        assert!(handle_a.join().unwrap().is_err());
+        assert!(handle_c.join().unwrap().is_ok());
+        assert_eq!(pool.backend.open_auth_calls.load(Ordering::SeqCst), 3);
+        assert_eq!(pool.lock_state().unwrap().closing_sessions, 0);
+    }
+
+    /// Regression: `validate_key_eager` (backing `Pkcs11SessionPool::signer`)
+    /// must discard dead sessions instead of returning them to `idle`, recover
+    /// cleanly after a token reset before signer creation, and still keep
+    /// healthy sessions on terminal key/curve errors without re-authenticating.
+    #[test]
+    fn validate_key_eager_discards_dead_sessions_and_recovers() {
+        let pool = PoolCore::new(MockBackend::new(), 4).unwrap();
+        let key = test_key();
+
+        // 1. Token resets after pool creation and recovery is temporarily
+        // unavailable: dead session must be discarded and pool must enter
+        // `NeedsRecovery` rather than returning the dead session to `idle`.
+        pool.backend.invalidate_all_sessions();
+        pool.backend.fail_open_auth.store(true, Ordering::SeqCst);
+        assert!(pool.validate_key_eager(&key).is_err());
+        {
+            let guard = pool.lock_state().unwrap();
+            assert!(
+                guard.idle.is_empty(),
+                "dead session must never be returned to the idle pool"
+            );
+            assert!(matches!(guard.status, PoolStatus::NeedsRecovery { .. }));
+        }
+        assert_eq!(pool.backend.open_sessions.load(Ordering::SeqCst), 0);
+
+        // Once the token returns, the next `validate_key_eager` recovers cleanly.
+        pool.backend.fail_open_auth.store(false, Ordering::SeqCst);
+        pool.validate_key_eager(&key).unwrap();
+        assert_eq!(pool.backend.open_auth_calls.load(Ordering::SeqCst), 3);
+        assert_eq!(pool.lock_state().unwrap().idle.len(), 1);
+
+        // 2. Token resets again while healthy: `validate_key_eager` recovers in
+        // a single call and caches the handle on the fresh epoch.
+        pool.backend.invalidate_all_sessions();
+        let key2 = KeySpec {
+            label: "second-key".into(),
+            id: None,
+            algorithm: SignatureAlgorithm::Ecdsa(EcCurve::P256, HashAlgorithm::Sha256),
+        };
+        pool.validate_key_eager(&key2).unwrap();
+        assert_eq!(pool.backend.open_auth_calls.load(Ordering::SeqCst), 4);
+        assert!(pool.sign(&key2, b"msg").is_ok());
+        assert_eq!(pool.backend.open_auth_calls.load(Ordering::SeqCst), 4);
+
+        // 3. Terminal lookup failure (missing key / wrong curve): session is
+        // healthy and returned to `idle` without triggering recovery.
+        pool.backend
+            .fail_find_terminal
+            .store(true, Ordering::SeqCst);
+        let missing_key = KeySpec {
+            label: "missing-key".into(),
+            id: None,
+            algorithm: SignatureAlgorithm::Ecdsa(EcCurve::P256, HashAlgorithm::Sha256),
+        };
+        assert!(pool.validate_key_eager(&missing_key).is_err());
+        assert_eq!(pool.backend.open_auth_calls.load(Ordering::SeqCst), 4);
+        {
+            let guard = pool.lock_state().unwrap();
+            assert_eq!(guard.idle.len(), 1);
+            assert!(matches!(guard.status, PoolStatus::Active { .. }));
+        }
     }
 
     /// Invariant: a panic during recovery releases `Recovering` so waiting

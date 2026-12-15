@@ -1638,6 +1638,22 @@ fn pooled_signer_failover_and_policy(
         }
     }
 
+    // 1b. Token reset after pool creation and before the first signer is built:
+    //     `pool.signer()` must discard the dead session and recover cleanly.
+    {
+        let provider =
+            Pkcs11Provider::new_with_token(module, MAIN_TOKEN, None).expect("select main token");
+        let pool = Pkcs11SessionPool::new(provider, USER_PIN).expect("create session pool");
+        close_all_sessions(module, slot);
+        let ec_signer = pool
+            .signer(EC_KEY, ECDSA_P256)
+            .expect("signer creation must recover after pre-signer session loss");
+        let sig = ec_signer
+            .sign(MESSAGE)
+            .expect("sign after pre-signer recovery");
+        assert!(ec_verifier.verify(MESSAGE, &sig).unwrap());
+    }
+
     // 2. Standalone PooledPkcs11Signer::new convenience constructor + failover
     //    covering both token (label + serial) and explicit slot-id selectors.
     let serial = setup

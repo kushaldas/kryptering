@@ -112,14 +112,16 @@ and a `Condvar`:
    **outside** the pool mutex so a stalled network HSM close never blocks other
    threads.
 2. Exactly one thread transitions `Active` / `NeedsRecovery` to
-   `Recovering { target_generation }` and waits until `in_flight == 0` so every
+   `Recovering { target_generation }` and waits until both `in_flight == 0` and
+   `closing_sessions == 0` so every checked-out, opening, and drained-idle
    session from the previous epoch has closed before `C_Login` runs.
 3. The recoverer calls `resolve_slot()` and `open_raw_authenticated_session()`,
    then either publishes `Active { generation: target_generation, slot }` (and
    resets `effective_max_sessions`) or records the error and transitions to
    `NeedsRecovery`, waking all waiters via `notify_all()`.
-4. RAII guards (`RecoveryGuard`, `SiblingOpenGuard`, `CheckedOutSession`) ensure
-   panics release `in_flight` and exit `Recovering` without deadlocking waiters.
+4. RAII guards (`RecoveryGuard`, `SiblingOpenGuard`, `CheckedOutSession`,
+   `ClosingSessionsGuard`) ensure panics release `in_flight` /
+   `closing_sessions` and exit `Recovering` without deadlocking waiters.
 5. Every `sign()` call tracks `recovered: bool` across all state arms (both
    `SessionDied` and `NeedsRecovery` / `Recovering`) and caps signing to at
    most two attempts and one recovery cycle, preventing unbounded retry loops
@@ -153,14 +155,17 @@ and a `Condvar`:
 
 ## Verification
 
-- **Deterministic unit tests (`src/pkcs11/pool.rs`)**: 11 mock-backend tests
+- **Deterministic unit tests (`src/pkcs11/pool.rs`)**: 13 mock-backend tests
   verifying slot re-enumeration on failover, fail-closed slot-resolution errors
   and later recovery, terminal error non-retry, strict single-recovery bound
-  from `NeedsRecovery` without leaving failed sessions `Active`, 16-thread
-  single-flight failover with exactly 1 `C_Login`, zero livelock on persistent
-  sign failures, true 4-thread parallel execution outside the pool lock,
-  `CKR_SESSION_COUNT` cap adaptation, panic safety during recovery, and
-  `RvError` classification across `SignInit`, `Sign`, `GetAttributeValue`, and
+  from `NeedsRecovery` without leaving failed sessions `Active`, recovery
+  waiting for drained idle sessions to finish closing after a post-recovery
+  failure, eager key validation discarding dead sessions and recovering after a
+  pre-signer token reset, 16-thread single-flight failover with exactly 1
+  `C_Login`, zero livelock on persistent sign failures, true 4-thread parallel
+  execution outside the pool lock, `CKR_SESSION_COUNT` cap adaptation with
+  atomic mock quota enforcement, panic safety during recovery, and `RvError`
+  classification across `SignInit`, `Sign`, `GetAttributeValue`, and
   `FindObjects`.
 - **SoftHSM2 integration tests (`tests/pkcs11_softhsm.rs`)**: multi-key sharing
   on one `Pkcs11SessionPool`, `Debug` PIN non-leakage, ADR 0003 rejection of
