@@ -388,16 +388,6 @@ pub(crate) fn p521_sig_to_raw(sig: &p521::ecdsa::Signature) -> Vec<u8> {
     out
 }
 
-/// Left-pad a prehash with zeros to match the EC field size.
-pub(crate) fn pad_prehash(prehash: &[u8], field_size: usize) -> Vec<u8> {
-    if prehash.len() >= field_size {
-        return prehash.to_vec();
-    }
-    let mut padded = vec![0u8; field_size];
-    padded[field_size - prehash.len()..].copy_from_slice(prehash);
-    padded
-}
-
 #[cfg(test)]
 mod tests {
     use p256::elliptic_curve::Generate;

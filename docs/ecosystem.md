@@ -1,6 +1,6 @@
 # Dependency ecosystem status
 
-**Last reviewed:** 2026-12-09 (previous: 2026-11-09)
+**Last reviewed:** 2026-12-15 (previous: 2026-12-09)
 **Tool:** `cargo outdated --depth 1` against the top-level `Cargo.toml`
 **Scope:** all direct dependencies, plus compatible transitive updates and `cargo audit`.
 
@@ -23,10 +23,9 @@ internal hash implementations sharing digest 0.11, with no exchanged types.
 
 | Crate | Current | Latest | Reason held |
 |---|---|---|---|
-| `aes` | 0.9.2 | 0.9.4 | 0.9.3 and 0.9.4 require Rust 1.89; MSRV remains 1.88, enforced by resolver 3 |
 | `sha3` | 0.11.0 | 0.12.0 | 0.12 removed `EagerHash`; current HMAC/HKDF/DSA and SLH-DSA consumers require the old API |
 
-`cargo outdated --depth 1` reports only these two rows after the update.
+`cargo outdated --depth 1` reports only this row after the update.
 The exact Ed448/X448 prerelease pins are still the latest published releases.
 
 ### SHA-3 compatibility evidence (registry sources)
@@ -37,7 +36,7 @@ The exact Ed448/X448 prerelease pins are still the latest published releases.
 | `hkdf 0.13.0` | uses HMAC and its `EagerHash` bound |
 | `dsa 0.7.0` | `digest = 0.11`; signing uses eager hash cores |
 | `slh-dsa 0.2.0` | `sha3 = 0.11` |
-| `ml-kem 0.3.7` | `sha3 = 0.12` internally |
+| `ml-kem 0.3.8` | `sha3 = 0.12` internally |
 
 Revisit the direct SHA-3 bump when these consumers support the new hash
 implementation. No probe was needed: the upstream type bounds and removed
@@ -46,6 +45,26 @@ exports establish the blocker.
 Deliberately removed: `rand` (replaced by `getrandom::SysRng` everywhere),
 `generic-array` (gone with digest 0.10), the unused provider-neutral
 `pkcs8 0.10` dependency, and the `pkcs8-pq` alias (now plain `pkcs8 0.11`).
+
+### Updates applied on 2026-12-15 (release 0.8.3)
+
+- MSRV raised from Rust 1.88 to Rust 1.89 (`Cargo.toml`, `README.md`, CI).
+- Direct dependencies: `ecdsa` `0.17.0 -> 0.17.1` (replacing yanked `0.17.0`;
+  adopted raw unpadded prehash input for FIPS 186-5 `bits2int`), `p521`
+  `0.14.0 -> 0.14.1`, `aes` `0.9.2 -> 0.9.4`, `ml-kem` `0.3.7 -> 0.3.8`,
+  `aws-lc-rs` `1.19.0 -> 1.20.0`, `ml-dsa` `0.1.2 -> 0.1.3`, `rustls`
+  `0.23.48 -> 0.23.49`.
+- Lockfile patches via `cargo update`: `autocfg` `1.5.1 -> 1.5.2`,
+  `aws-lc-fips-sys` `0.14.4 -> 0.14.5`, `aws-lc-sys` `0.47.0 -> 0.48.0`,
+  `cc` `1.13.0 -> 1.14.0`, `cpufeatures` `0.3.1 -> 0.3.2`,
+  `find-msvc-tools` `0.1.17 -> 0.1.18`, `hybrid-array` `0.4.15 -> 0.4.16`,
+  `keccak` `0.2.2 -> 0.2.3`, `module-lattice` `0.2.6 -> 0.2.7`; dropped
+  `fs_extra 1.3.0`.
+- Verification: `cargo audit --deny warnings` clean (0 vulnerabilities, 0
+  warnings, 153 packages, 1,650 advisories); RustCrypto full tests (229 passed)
+  and AWS-LC full tests (83 passed), including cross-implementation P-521
+  FIPS 186-5 verification; `cargo clippy -- -D warnings` and `cargo +1.89.0 check`
+  on both feature sets, and `cargo fmt -- --check` all pass.
 
 ### Updates applied on 2026-12-09 (release 0.8.2)
 

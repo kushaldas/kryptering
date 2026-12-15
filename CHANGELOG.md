@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.8.3 - [2026-12-15]
+
+### Fixed
+
+- Pass raw unpadded message digests directly to `PrehashSigner::sign_prehash`
+  and `PrehashVerifier::verify_prehash` in the RustCrypto ECDSA backend instead
+  of left-padding them to the curve field byte length. With `ecdsa 0.17.1`
+  (which replaced yanked `0.17.0` and implements FIPS 186-5 `bits2int`),
+  left-padding P-521 digests to 66 bytes caused `ecdsa` to right-shift the
+  hash by 7 bits, producing invalid P-521 signatures and rejecting valid
+  external P-521 signatures.
+- Add cross-implementation P-521 signing and verification interoperability
+  tests in `tests/provider_baseline.rs` against standard `p521::ecdsa`.
+
+### Changed
+
+- Raise MSRV from Rust 1.88 to Rust 1.89, allowing `aes` (`0.9.4`),
+  `keccak` (`0.2.3`), and `ml-kem` (`0.3.8`) to update.
+- Require `ecdsa 0.17.1` and `p521 0.14.1` (replacing yanked `ecdsa 0.17.0`),
+  and update `aws-lc-rs` (`1.20.0`), `ml-dsa` (`0.1.3`), `rustls` (`0.23.49`),
+  and compatible Rust 1.89 lockfile dependencies (dropping `fs_extra 1.3.0`).
+
 ## 0.8.2 - [2026-12-09]
 
 ### Changed
