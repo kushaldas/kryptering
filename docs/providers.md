@@ -11,6 +11,11 @@ See [ADR 0003](adr/0003-cryptographic-input-and-token-validation.md) for the
 0.6.0 validation decisions, legacy limits, token lifecycle rules, and the
 remaining XMLSec compatibility limitation.
 
+See [ADR 0004](adr/0004-pkcs11-module-lifetime.md) for process-lifetime
+retention of initialized PKCS#11 modules, and
+[ADR 0005](adr/0005-pkcs11-session-pool-and-failover.md) for bounded PKCS#11
+session pooling and single-flight failover.
+
 ## Selection contract
 
 | Domain | Features | Rule |
@@ -147,17 +152,25 @@ valid DER is recognized, invalid scalars are errors, without a raw fallback.
 Opening a session succeeds only when the token actually authenticates the
 supplied PIN. `CKR_USER_ALREADY_LOGGED_IN` is always refused, even for a PIN
 previously accepted by kryptering: raw sessions and external contexts can
-change authentication state without notification. Reuse one `Pkcs11Session`
-when constructing multiple signers, verifiers, or other operation objects;
-they share its synchronized session and may be used concurrently. Close all
-session handles and operation objects before requesting a fresh login.
+change authentication state without notification. Reuse one `Pkcs11Session` when constructing multiple signers, verifiers, or
+other operation objects; they share its synchronized session and may be used
+concurrently. For HSM clusters or concurrent signing workloads that need
+failover recovery and parallel `C_Sign` execution, construct one
+`Pkcs11SessionPool` per token and derive `PooledPkcs11Signer` instances from
+it (or use `PooledPkcs11Signer::new` for a single-key token); the pool still
+authenticates session #1 fail-closed on `CKR_USER_ALREADY_LOGGED_IN`, opens
+additional sibling sessions lazily within that authenticated epoch, and
+performs single-flight slot re-enumeration and re-login on session-class
+failures. Close all session handles, pools, and operation objects before
+requesting a fresh login.
 
-RSA signing, verification and key transport read the selected token object's
-`CKA_MODULUS` on every use while holding the session lock. Its significant
-size must be at least 2048 bits, or 1024 bits in non-FIPS `legacy` builds.
-Missing, unreadable, empty or zero moduli are errors. This applies to private
-and public objects alike; tokens must expose the public modulus even when
-the private exponent remains non-extractable.
+RSA signing, verification and key transport — including `PooledPkcs11Signer` —
+read the selected token object's `CKA_MODULUS` on every use while holding
+exclusive ownership of the session. Its significant size must be at least 2048
+bits, or 1024 bits in non-FIPS `legacy` builds. Missing, unreadable, empty or
+zero moduli are errors. This applies to private and public objects alike;
+tokens must expose the public modulus even when the private exponent remains
+non-extractable.
 
 AES-KW checks token output lengths as well as caller input lengths. Wrapping
 must add exactly eight bytes, and unwrapping must remove exactly eight bytes,
