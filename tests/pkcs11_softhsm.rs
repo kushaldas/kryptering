@@ -18,7 +18,8 @@ use cryptoki::slot::Slot;
 use cryptoki::types::{AuthPin, RawAuthPin};
 use kryptering::pkcs11::{
     Pkcs11Cipher, Pkcs11Decryptor, Pkcs11Encryptor, Pkcs11HmacSigner, Pkcs11KeyAgreement,
-    Pkcs11KeyWrapper, Pkcs11Provider, Pkcs11Session, Pkcs11Signer, Pkcs11Verifier,
+    Pkcs11KeyWrapper, Pkcs11Provider, Pkcs11Session, Pkcs11SessionPool, Pkcs11Signer,
+    Pkcs11Verifier, PooledPkcs11Signer,
 };
 use kryptering::{
     AesKeySize, CipherAlgorithm, EcCurve, HashAlgorithm, KeyAlgorithm, KeyTransportAlgorithm,
@@ -183,7 +184,19 @@ fn softhsm2_token_backs_every_pkcs11_operation() {
     aes_gcm_matches_software(&session);
     key_wrapper_matches_software(&setup, main_slot, &session);
     ecdh_matches_software_and_destroys_the_secret(&session);
+    let rsa_pub = rsa_public_key(&session);
+    let ec_pub = {
+        use p256::pkcs8::EncodePublicKey;
+        let point = ec_public_point(&session);
+        let key = p256::PublicKey::from_sec1_bytes(&point).expect("token P-256 public point");
+        SoftwareKey::from_spki_der(
+            KeyAlgorithm::Ec(EcCurve::P256),
+            key.to_public_key_der().unwrap().as_bytes(),
+        )
+        .unwrap()
+    };
     drop(session);
+    pooled_signer_failover_and_policy(&setup, &module, main_slot, &rsa_pub, &ec_pub);
     pin_change_takes_effect_with_the_next_login(&setup, main_slot, &provider);
     drop(provider);
 
@@ -1491,4 +1504,158 @@ fn rsa_public_key(session: &Pkcs11Session) -> SoftwareKey {
     .expect("token RSA public key");
     let der = key.to_public_key_der().unwrap();
     SoftwareKey::from_spki_der(KeyAlgorithm::Rsa, der.as_bytes()).unwrap()
+}
+
+fn close_all_sessions(module: &Path, slot: Slot) {
+    // SAFETY: the library is already loaded and initialised; taking another
+    // handle lets the test simulate an HSM failover / token session drop.
+    let raw = unsafe { cryptoki_sys::Pkcs11::new(module) }.expect("load raw PKCS#11 bindings");
+    let slot_id = slot.id() as cryptoki_sys::CK_SLOT_ID;
+    let rv = unsafe { raw.C_CloseAllSessions(slot_id) };
+    assert_eq!(
+        rv,
+        cryptoki_sys::CKR_OK,
+        "C_CloseAllSessions returned {rv:#x}"
+    );
+}
+
+/// End-to-end verification of `Pkcs11SessionPool` and `PooledPkcs11Signer`:
+/// multi-key sharing, ADR 0003 RSA policy, PIN non-leakage in `Debug`,
+/// single- and multi-threaded failover across `C_CloseAllSessions` and
+/// `C_Logout`, and parallel multi-session signing.
+fn pooled_signer_failover_and_policy(
+    setup: &Pkcs11,
+    module: &Path,
+    slot: Slot,
+    rsa_pub: &SoftwareKey,
+    ec_pub: &SoftwareKey,
+) {
+    use std::sync::{Arc, Barrier};
+
+    let rsa_verifier = SoftwareVerifier::new(RSA_PSS, rsa_pub.clone()).unwrap();
+    let ec_verifier = SoftwareVerifier::new(ECDSA_P256, ec_pub.clone()).unwrap();
+
+    // 1. Multi-key pool sharing on the same token + ADR 0003 enforcement.
+    {
+        let provider =
+            Pkcs11Provider::new_with_token(module, MAIN_TOKEN, None).expect("select main token");
+        let pool = Pkcs11SessionPool::with_max_sessions(provider, USER_PIN, 4)
+            .expect("create session pool");
+        assert_eq!(pool.max_sessions(), 4);
+
+        let ec_signer = pool.signer(EC_KEY, ECDSA_P256).expect("pooled EC signer");
+        let rsa_signer = pool.signer(RSA_KEY, RSA_PSS).expect("pooled RSA signer");
+
+        // Debug must never expose the retained PIN.
+        assert!(!format!("{pool:?}").contains(USER_PIN));
+        assert!(!format!("{ec_signer:?}").contains(USER_PIN));
+
+        // Creating an independent second pool on an already-logged-in token
+        // must still fail closed per ADR 0003.
+        let p2 = Pkcs11Provider::new_with_slot_id(module, slot.id()).unwrap();
+        let err = Pkcs11SessionPool::new(p2, USER_PIN)
+            .expect_err("second independent pool must fail on already-logged-in token");
+        assert!(err.to_string().contains("already logged in"), "got: {err}");
+
+        // Both signers sharing the pool sign and verify cleanly.
+        let ec_sig = ec_signer.sign(MESSAGE).expect("pooled ECDSA sign");
+        assert!(ec_verifier.verify(MESSAGE, &ec_sig).unwrap());
+        let rsa_sig = rsa_signer.sign(MESSAGE).expect("pooled RSA-PSS sign");
+        assert!(rsa_verifier.verify(MESSAGE, &rsa_sig).unwrap());
+
+        // ADR 0003: undersized RSA keys must be rejected by PooledPkcs11Signer
+        // on the same feature policy as Pkcs11Signer.
+        for label in [RSA_TOO_SMALL_KEY, RSA_LEGACY_KEY] {
+            let allowed = label == RSA_LEGACY_KEY && cfg!(feature = "legacy");
+            let signer = pool.signer(label, RSA_PSS).unwrap();
+            let result = signer.sign(MESSAGE);
+            if allowed {
+                assert!(result.is_ok(), "legacy 1024-bit RSA key should sign");
+            } else {
+                let err = result.expect_err("undersized RSA key must be rejected");
+                assert!(
+                    matches!(err, kryptering::Error::UnsupportedAlgorithm { .. }),
+                    "got: {err}"
+                );
+                assert!(
+                    err.to_string().contains("PKCS#11 requires at least"),
+                    "got: {err}"
+                );
+            }
+        }
+
+        // Single-thread failover after C_CloseAllSessions hitting RSA first:
+        // regression check that validate_rsa_key's C_GetAttributeValue(CKA_MODULUS)
+        // routes session-class errors through recovery before C_Sign runs.
+        close_all_sessions(module, slot);
+        let rsa_sig = rsa_signer
+            .sign(MESSAGE)
+            .expect("RSA recover when validate_rsa_key hits dead session");
+        assert!(rsa_verifier.verify(MESSAGE, &rsa_sig).unwrap());
+        let ec_sig = ec_signer
+            .sign(MESSAGE)
+            .expect("EC reuse recovered epoch after RSA failover");
+        assert!(ec_verifier.verify(MESSAGE, &ec_sig).unwrap());
+
+        // Single-thread failover after C_CloseAllSessions hitting ECDSA first.
+        close_all_sessions(module, slot);
+        let ec_sig = ec_signer.sign(MESSAGE).expect("EC recover after close_all");
+        assert!(ec_verifier.verify(MESSAGE, &ec_sig).unwrap());
+        let rsa_sig = rsa_signer.sign(MESSAGE).expect("RSA reuse recovered epoch");
+        assert!(rsa_verifier.verify(MESSAGE, &rsa_sig).unwrap());
+
+        // Recovery after C_Logout (SoftHSM2 reports CKR_OBJECT_HANDLE_INVALID
+        // when private objects disappear after logout).
+        let raw = setup.open_rw_session(slot).expect("raw session for logout");
+        raw.logout().expect("C_Logout");
+        drop(raw);
+        let ec_sig = ec_signer.sign(MESSAGE).expect("recover after C_Logout");
+        assert!(ec_verifier.verify(MESSAGE, &ec_sig).unwrap());
+
+        // Concurrent 8-thread failover: single-flight recovery must succeed
+        // for every caller without CKR_USER_ALREADY_LOGGED_IN races.
+        let ec_arc = Arc::new(ec_signer);
+        for _round in 0..5 {
+            close_all_sessions(module, slot);
+            let barrier = Arc::new(Barrier::new(8));
+            std::thread::scope(|s| {
+                let handles: Vec<_> = (0..8)
+                    .map(|_| {
+                        let b = Arc::clone(&barrier);
+                        let sg = Arc::clone(&ec_arc);
+                        s.spawn(move || {
+                            b.wait();
+                            sg.sign(MESSAGE)
+                                .expect("concurrent failover sign must succeed")
+                        })
+                    })
+                    .collect();
+                for h in handles {
+                    let sig = h.join().unwrap();
+                    assert!(ec_verifier.verify(MESSAGE, &sig).unwrap());
+                }
+            });
+        }
+    }
+
+    // 2. Standalone PooledPkcs11Signer::new convenience constructor + failover
+    //    covering both token (label + serial) and explicit slot-id selectors.
+    let serial = setup
+        .get_token_info(slot)
+        .expect("C_GetTokenInfo")
+        .serial_number()
+        .to_owned();
+    for provider in [
+        Pkcs11Provider::new_with_token(module, MAIN_TOKEN, Some(&serial))
+            .expect("select main token by label and serial"),
+        Pkcs11Provider::new_with_slot_id(module, slot.id()).expect("select main token by slot id"),
+    ] {
+        let signer = PooledPkcs11Signer::new(provider, USER_PIN, EC_KEY, ECDSA_P256)
+            .expect("standalone pooled signer");
+        let sig1 = signer.sign(MESSAGE).expect("initial sign");
+        assert!(ec_verifier.verify(MESSAGE, &sig1).unwrap());
+        close_all_sessions(module, slot);
+        let sig2 = signer.sign(MESSAGE).expect("failover sign");
+        assert!(ec_verifier.verify(MESSAGE, &sig2).unwrap());
+    }
 }

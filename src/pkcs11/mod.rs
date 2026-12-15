@@ -28,8 +28,9 @@ use zeroize::{Zeroize, Zeroizing};
 mod context_cache;
 pub mod pool;
 
-pub use pool::PooledPkcs11Signer;
+pub use pool::{Pkcs11SessionPool, PooledPkcs11Signer};
 
+use std::borrow::Cow;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -38,10 +39,23 @@ use std::time::{Duration, Instant};
 // Provider & session
 // ---------------------------------------------------------------------------
 
+/// How a [`Pkcs11Provider`] selected its slot, retained so pooled failover can
+/// re-enumerate slots against the original deployment selector.
+#[derive(Clone, Debug)]
+enum SlotSelector {
+    SingleInitialized,
+    SlotId(u64),
+    Token {
+        label: String,
+        serial: Option<String>,
+    },
+}
+
 /// Manages a PKCS#11 library and slot.
 pub struct Pkcs11Provider {
     pkcs11: cryptoki::context::Pkcs11,
     slot: cryptoki::slot::Slot,
+    selector: SlotSelector,
 }
 
 impl Pkcs11Provider {
@@ -89,27 +103,25 @@ impl Pkcs11Provider {
     /// [`preload`](Self::preload) for lifecycle requirements.
     pub fn new(library_path: &Path) -> Result<Self> {
         let pkcs11 = load_initialized_context(library_path)?;
-        let slots = pkcs11
-            .get_slots_with_initialized_token()
-            .map_err(|e| Error::Pkcs11(format!("C_GetSlotList failed: {e}")))?;
-        let slot = select_single_initialized_slot(&slots)?;
-        Ok(Self { pkcs11, slot })
+        let selector = SlotSelector::SingleInitialized;
+        let slot = resolve_slot_with(&pkcs11, &selector)?;
+        Ok(Self {
+            pkcs11,
+            slot,
+            selector,
+        })
     }
 
     /// Load a PKCS#11 library and bind to a specific initialized slot id.
     pub fn new_with_slot_id(library_path: &Path, slot_id: u64) -> Result<Self> {
         let pkcs11 = load_initialized_context(library_path)?;
-        let slot = Slot::try_from(slot_id)
-            .map_err(|e| Error::Pkcs11(format!("invalid PKCS#11 slot id {slot_id}: {e}")))?;
-        let token_info = pkcs11
-            .get_token_info(slot)
-            .map_err(|e| Error::Pkcs11(format!("C_GetTokenInfo failed for slot {slot}: {e}")))?;
-        if !token_info.token_initialized() {
-            return Err(Error::Pkcs11(format!(
-                "slot {slot} does not contain an initialized token"
-            )));
-        }
-        Ok(Self { pkcs11, slot })
+        let selector = SlotSelector::SlotId(slot_id);
+        let slot = resolve_slot_with(&pkcs11, &selector)?;
+        Ok(Self {
+            pkcs11,
+            slot,
+            selector,
+        })
     }
 
     /// Load a PKCS#11 library and bind to a token identified by label and,
@@ -124,23 +136,16 @@ impl Pkcs11Provider {
         token_serial: Option<&str>,
     ) -> Result<Self> {
         let pkcs11 = load_initialized_context(library_path)?;
-        let slots = pkcs11
-            .get_slots_with_token()
-            .map_err(|e| Error::Pkcs11(format!("C_GetSlotList failed: {e}")))?;
-        let mut matches = Vec::new();
-        for slot in slots {
-            let token_info = pkcs11.get_token_info(slot).map_err(|e| {
-                Error::Pkcs11(format!("C_GetTokenInfo failed for slot {slot}: {e}"))
-            })?;
-            if token_info.token_initialized()
-                && token_info.label() == token_label
-                && token_serial.is_none_or(|serial| token_info.serial_number() == serial)
-            {
-                matches.push(slot);
-            }
-        }
-        let slot = select_unique_matching_token(&matches, token_label, token_serial)?;
-        Ok(Self { pkcs11, slot })
+        let selector = SlotSelector::Token {
+            label: token_label.to_owned(),
+            serial: token_serial.map(str::to_owned),
+        };
+        let slot = resolve_slot_with(&pkcs11, &selector)?;
+        Ok(Self {
+            pkcs11,
+            slot,
+            selector,
+        })
     }
 
     /// Return the selected slot id.
@@ -148,7 +153,28 @@ impl Pkcs11Provider {
         self.slot.id()
     }
 
-    fn open_session_on_slot(&self, pin: &[u8], slot: Slot) -> Result<Pkcs11Session> {
+    /// Return the initial slot bound at provider construction time.
+    pub(super) fn bound_slot(&self) -> Slot {
+        self.slot
+    }
+
+    /// Re-enumerate slots using this provider's original selector.
+    ///
+    /// Used by pooled failover so token movement across slot IDs or cluster
+    /// re-enumeration is picked up on recovery without paying `C_GetSlotList`
+    /// on the steady-state signing hot path.
+    pub(super) fn resolve_slot(&self) -> Result<Slot> {
+        MODULE_CONTEXTS.check_process()?;
+        resolve_slot_with(&self.pkcs11, &self.selector)
+    }
+
+    /// Open a raw read-write session on `slot` and authenticate with `pin`,
+    /// failing closed on `CKR_USER_ALREADY_LOGGED_IN` per ADR 0003.
+    pub(super) fn open_raw_authenticated_session(
+        &self,
+        slot: Slot,
+        pin: &[u8],
+    ) -> Result<cryptoki::session::Session> {
         use cryptoki::error::{Error as CrError, RvError};
         MODULE_CONTEXTS.check_process()?;
         crate::backend::ensure_backend()?;
@@ -158,20 +184,132 @@ impl Pkcs11Provider {
             .open_rw_session(slot)
             .map_err(|e| Error::Pkcs11(format!("C_OpenSession failed: {e}")))?;
         match session.login_with_raw(cryptoki::session::UserType::User, &raw_pin) {
-            Ok(()) => {}
+            Ok(()) => Ok(session),
             // PKCS#11 does not authenticate the supplied PIN in this case.
             // Raw sessions and external contexts can change login state without
             // notification, so no cached verifier can prove login continuity.
-            Err(CrError::Pkcs11(RvError::UserAlreadyLoggedIn, _)) => {
-                return Err(Error::Pkcs11("cannot verify PIN: token already logged in; reuse the authenticated session or close all sessions before logging in again".into()));
-            }
-            Err(e) => return Err(Error::Pkcs11(format!("C_Login failed: {e}"))),
+            Err(CrError::Pkcs11(RvError::UserAlreadyLoggedIn, _)) => Err(Error::Pkcs11(
+                "cannot verify PIN: token already logged in; reuse the authenticated session or \
+                 close all sessions before logging in again"
+                    .into(),
+            )),
+            Err(e) => Err(Error::Pkcs11(format!("C_Login failed: {e}"))),
         }
+    }
+
+    /// Open an additional read-write session on `slot` within an already-
+    /// authenticated pool epoch (without calling `C_Login`, which PKCS#11
+    /// shares across all application sessions on the token).
+    ///
+    /// Verifies via `C_GetSessionInfo` that the new session actually entered a
+    /// logged-in user state; if the token was logged out concurrently, returns
+    /// a session-class `UserNotLoggedIn` error so the pool triggers recovery.
+    pub(super) fn open_raw_sibling_session(
+        &self,
+        slot: Slot,
+    ) -> std::result::Result<cryptoki::session::Session, SessionOpError> {
+        use cryptoki::context::Function;
+        use cryptoki::error::{Error as CrError, RvError};
+        use cryptoki::session::SessionState;
+
+        MODULE_CONTEXTS
+            .check_process()
+            .map_err(SessionOpError::Other)?;
+        crate::backend::ensure_backend().map_err(SessionOpError::Other)?;
+        let session =
+            self.pkcs11
+                .open_rw_session(slot)
+                .map_err(|error| SessionOpError::Cryptoki {
+                    context: "C_OpenSession failed",
+                    error,
+                })?;
+        let info = session
+            .get_session_info()
+            .map_err(|error| SessionOpError::Cryptoki {
+                context: "C_GetSessionInfo failed",
+                error,
+            })?;
+        match info.session_state() {
+            SessionState::RwUser | SessionState::RoUser => Ok(session),
+            _ => Err(SessionOpError::Cryptoki {
+                context: "sibling session is not logged in",
+                error: CrError::Pkcs11(RvError::UserNotLoggedIn, Function::GetSessionInfo),
+            }),
+        }
+    }
+
+    fn open_session_on_slot(&self, pin: &[u8], slot: Slot) -> Result<Pkcs11Session> {
+        let session = self.open_raw_authenticated_session(slot, pin)?;
         Ok(Pkcs11Session {
             session: Arc::new(Mutex::new(session)),
             pkcs11: self.pkcs11.clone(),
             slot,
         })
+    }
+}
+
+fn resolve_slot_with(pkcs11: &cryptoki::context::Pkcs11, selector: &SlotSelector) -> Result<Slot> {
+    match selector {
+        SlotSelector::SingleInitialized => {
+            let slots = pkcs11
+                .get_slots_with_initialized_token()
+                .map_err(|e| Error::Pkcs11(format!("C_GetSlotList failed: {e}")))?;
+            select_single_initialized_slot(&slots)
+        }
+        SlotSelector::SlotId(slot_id) => {
+            let slot = Slot::try_from(*slot_id)
+                .map_err(|e| Error::Pkcs11(format!("invalid PKCS#11 slot id {slot_id}: {e}")))?;
+            let token_info = pkcs11.get_token_info(slot).map_err(|e| {
+                Error::Pkcs11(format!("C_GetTokenInfo failed for slot {slot}: {e}"))
+            })?;
+            if !token_info.token_initialized() {
+                return Err(Error::Pkcs11(format!(
+                    "slot {slot} does not contain an initialized token"
+                )));
+            }
+            Ok(slot)
+        }
+        SlotSelector::Token { label, serial } => {
+            let slots = pkcs11
+                .get_slots_with_token()
+                .map_err(|e| Error::Pkcs11(format!("C_GetSlotList failed: {e}")))?;
+            let mut matches = Vec::new();
+            for slot in slots {
+                let token_info = pkcs11.get_token_info(slot).map_err(|e| {
+                    Error::Pkcs11(format!("C_GetTokenInfo failed for slot {slot}: {e}"))
+                })?;
+                if token_info.token_initialized()
+                    && token_info.label() == label.as_str()
+                    && serial
+                        .as_deref()
+                        .is_none_or(|expected| token_info.serial_number() == expected)
+                {
+                    matches.push(slot);
+                }
+            }
+            select_unique_matching_token(&matches, label, serial.as_deref())
+        }
+    }
+}
+
+/// Internal error preserving the raw `cryptoki` error so the session pool can
+/// classify session-lifecycle failures separately from key/policy errors.
+pub(super) enum SessionOpError {
+    Cryptoki {
+        context: &'static str,
+        error: cryptoki::error::Error,
+    },
+    Other(Error),
+}
+
+impl From<SessionOpError> for Error {
+    fn from(err: SessionOpError) -> Self {
+        match err {
+            SessionOpError::Cryptoki { context, error } => {
+                Error::Pkcs11(format!("{context}: {error}"))
+            }
+            SessionOpError::Other(err) => err,
+        }
     }
 }
 
@@ -361,32 +499,45 @@ impl Pkcs11Session {
         class: ObjectClass,
         id: Option<&[u8]>,
     ) -> Result<ObjectHandle> {
-        let mut template = vec![
-            Attribute::Class(class),
-            Attribute::Label(label.as_bytes().to_vec()),
-        ];
-        if let Some(id) = id {
-            template.push(Attribute::Id(id.to_vec()));
-        }
         let session = self
             .session
             .lock()
             .map_err(|e| Error::Pkcs11(format!("session lock poisoned: {e}")))?;
-        let mut objects = session
+        find_object_on_session_raw(&session, label, class, id).map_err(Error::from)
+    }
+}
+
+pub(super) fn find_object_on_session_raw(
+    session: &cryptoki::session::Session,
+    label: &str,
+    class: ObjectClass,
+    id: Option<&[u8]>,
+) -> std::result::Result<ObjectHandle, SessionOpError> {
+    let mut template = vec![
+        Attribute::Class(class),
+        Attribute::Label(label.as_bytes().to_vec()),
+    ];
+    if let Some(id) = id {
+        template.push(Attribute::Id(id.to_vec()));
+    }
+    let mut objects =
+        session
             .find_objects(&template)
-            .map_err(|e| Error::Pkcs11(format!("C_FindObjects failed: {e}")))?;
-        match objects.len() {
-            0 => Err(Error::Pkcs11(format!(
-                "no {class} object found with label {label:?}{}",
-                id.map(|_| " and matching CKA_ID").unwrap_or_default()
-            ))),
-            1 => Ok(objects.remove(0)),
-            n => Err(Error::Pkcs11(format!(
-                "ambiguous {class} object lookup: {n} objects found with label {label:?}{}; \
-                 use a unique label or the *_by_id lookup methods",
-                id.map(|_| " and matching CKA_ID").unwrap_or_default()
-            ))),
-        }
+            .map_err(|error| SessionOpError::Cryptoki {
+                context: "C_FindObjects failed",
+                error,
+            })?;
+    match objects.len() {
+        0 => Err(SessionOpError::Other(Error::Pkcs11(format!(
+            "no {class} object found with label {label:?}{}",
+            id.map(|_| " and matching CKA_ID").unwrap_or_default()
+        )))),
+        1 => Ok(objects.remove(0)),
+        n => Err(SessionOpError::Other(Error::Pkcs11(format!(
+            "ambiguous {class} object lookup: {n} objects found with label {label:?}{}; \
+             use a unique label or the *_by_id lookup methods",
+            id.map(|_| " and matching CKA_ID").unwrap_or_default()
+        )))),
     }
 }
 
@@ -394,12 +545,13 @@ impl Pkcs11Session {
 // Algorithm -> Mechanism mapping
 // ---------------------------------------------------------------------------
 
-/// Enforce token RSA strength under the same session lock as the operation.
-fn validate_rsa_key(
+/// Enforce token RSA strength under the same session lock as the operation,
+/// preserving raw `cryptoki` errors for pooled failover classification.
+pub(super) fn validate_rsa_key_raw(
     session: &cryptoki::session::Session,
     key: ObjectHandle,
     operation: Operation,
-) -> Result<()> {
+) -> std::result::Result<(), SessionOpError> {
     let rsa = matches!(
         operation,
         Operation::Sign(SignatureAlgorithm::RsaPkcs1v15(_) | SignatureAlgorithm::RsaPss(_))
@@ -412,8 +564,20 @@ fn validate_rsa_key(
     }
     let attrs = session
         .get_attributes(key, &[AttributeType::Modulus])
-        .map_err(|e| Error::Pkcs11(format!("cannot read RSA CKA_MODULUS: {e}")))?;
-    check_rsa_modulus(&attrs, operation)
+        .map_err(|error| SessionOpError::Cryptoki {
+            context: "cannot read RSA CKA_MODULUS",
+            error,
+        })?;
+    check_rsa_modulus(&attrs, operation).map_err(SessionOpError::Other)
+}
+
+/// Enforce token RSA strength under the same session lock as the operation.
+fn validate_rsa_key(
+    session: &cryptoki::session::Session,
+    key: ObjectHandle,
+    operation: Operation,
+) -> Result<()> {
+    validate_rsa_key_raw(session, key, operation).map_err(Error::from)
 }
 
 /// Measure the significant modulus bits, failing closed on unavailable data.
@@ -524,6 +688,29 @@ fn check_key_curve(algorithm: SignatureAlgorithm, params: Option<&[u8]>) -> Resu
     }
 }
 
+/// Read the key's `CKA_EC_PARAMS` on a raw session and apply
+/// [`check_key_curve`], preserving raw `cryptoki` errors for pooled failover.
+pub(super) fn validate_key_curve_raw(
+    session: &cryptoki::session::Session,
+    key: ObjectHandle,
+    algorithm: SignatureAlgorithm,
+) -> std::result::Result<(), SessionOpError> {
+    if expected_signature_curve(algorithm).is_none() {
+        return Ok(());
+    }
+    let attrs = session
+        .get_attributes(key, &[AttributeType::EcParams])
+        .map_err(|error| SessionOpError::Cryptoki {
+            context: "cannot read CKA_EC_PARAMS",
+            error,
+        })?;
+    let params = attrs.iter().find_map(|attr| match attr {
+        Attribute::EcParams(params) => Some(params.as_slice()),
+        _ => None,
+    });
+    check_key_curve(algorithm, params).map_err(SessionOpError::Other)
+}
+
 /// Read the key's `CKA_EC_PARAMS` and apply [`check_key_curve`]. Algorithms
 /// without a curve (RSA, HMAC, post-quantum) skip the attribute read.
 fn validate_key_curve(
@@ -538,15 +725,7 @@ fn validate_key_curve(
         .session
         .lock()
         .map_err(|e| Error::Pkcs11(format!("session lock poisoned: {e}")))?;
-    let attrs = guard
-        .get_attributes(key, &[AttributeType::EcParams])
-        .map_err(|e| Error::Pkcs11(format!("cannot read CKA_EC_PARAMS: {e}")))?;
-    drop(guard);
-    let params = attrs.iter().find_map(|attr| match attr {
-        Attribute::EcParams(params) => Some(params.as_slice()),
-        _ => None,
-    });
-    check_key_curve(algorithm, params)
+    validate_key_curve_raw(&guard, key, algorithm).map_err(Error::from)
 }
 
 /// `CKM_ECDSA` returns raw `r || s` at the curve's field width; anything else
@@ -715,11 +894,12 @@ fn hash_to_mgf(h: HashAlgorithm, operation: Operation) -> Result<PkcsMgfType> {
 /// Prepare the data that will be passed to `C_Sign` / `C_Verify`.
 ///
 /// For ECDSA (CKM_ECDSA) the token expects a pre-computed hash; for all
-/// other mechanisms the token performs hashing internally.
-fn prepare_sign_data(algo: &SignatureAlgorithm, data: &[u8]) -> Result<Vec<u8>> {
+/// other mechanisms the token performs hashing internally and the caller's
+/// slice is borrowed without copying.
+fn prepare_sign_data<'a>(algo: &SignatureAlgorithm, data: &'a [u8]) -> Result<Cow<'a, [u8]>> {
     match algo {
-        SignatureAlgorithm::Ecdsa(_, hash) => crate::digest::digest(*hash, data),
-        _ => Ok(data.to_vec()),
+        SignatureAlgorithm::Ecdsa(_, hash) => Ok(Cow::Owned(crate::digest::digest(*hash, data)?)),
+        _ => Ok(Cow::Borrowed(data)),
     }
 }
 
