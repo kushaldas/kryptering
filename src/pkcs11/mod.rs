@@ -26,6 +26,9 @@ use cryptoki::types::Ulong;
 use zeroize::{Zeroize, Zeroizing};
 
 mod context_cache;
+pub mod pool;
+
+pub use pool::PooledPkcs11Signer;
 
 use std::path::Path;
 use std::sync::{Arc, Mutex};
