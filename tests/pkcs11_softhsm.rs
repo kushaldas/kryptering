@@ -1654,6 +1654,172 @@ fn pooled_signer_failover_and_policy(
         assert!(ec_verifier.verify(MESSAGE, &sig).unwrap());
     }
 
+    // 1c. Key relabelling / rotation across sessions on SoftHSM2:
+    //     recreating a signer on the same pool must pick up the rotated key,
+    //     and the old signer must fail closed instead of mixing keys.
+    {
+        use p256::pkcs8::EncodePublicKey;
+
+        let raw = setup.open_rw_session(slot).expect("raw session for keygen");
+        raw.login(UserType::User, Some(&AuthPin::from(USER_PIN)))
+            .expect("C_Login for keygen");
+
+        let make_p256 = |label: &str| {
+            let (pub_h, priv_h) = raw
+                .generate_key_pair(
+                    &Mechanism::EccKeyPairGen,
+                    &[
+                        Attribute::Token(true),
+                        Attribute::Private(false),
+                        Attribute::Label(label.into()),
+                        Attribute::EcParams(P256_EC_PARAMS.to_vec()),
+                        Attribute::Verify(true),
+                    ],
+                    &private_template(label, [Attribute::Sign(true)]),
+                )
+                .expect("C_GenerateKeyPair (rotation test)");
+            let attrs = raw
+                .get_attributes(pub_h, &[AttributeType::EcPoint])
+                .expect("read CKA_EC_POINT");
+            let raw_point = match &attrs[0] {
+                Attribute::EcPoint(b) if b.len() == 67 && b.starts_with(&[0x04, 0x41]) => {
+                    b[2..].to_vec()
+                }
+                Attribute::EcPoint(b) => b.clone(),
+                other => panic!("unexpected CKA_EC_POINT attribute: {other:?}"),
+            };
+            let pk = p256::PublicKey::from_sec1_bytes(&raw_point).expect("P-256 public key");
+            let sw = SoftwareKey::from_spki_der(
+                KeyAlgorithm::Ec(EcCurve::P256),
+                pk.to_public_key_der().unwrap().as_bytes(),
+            )
+            .unwrap();
+            let verifier = SoftwareVerifier::new(ECDSA_P256, sw).unwrap();
+            (pub_h, priv_h, verifier)
+        };
+
+        let (_, _, verifier_a) = make_p256("rot-ec");
+        let (_, _, verifier_b) = make_p256("rot-ec-next");
+        raw.logout().expect("logout after keygen");
+        drop(raw);
+
+        let provider =
+            Pkcs11Provider::new_with_token(module, MAIN_TOKEN, None).expect("select main token");
+        let pool = Pkcs11SessionPool::with_max_sessions(provider, USER_PIN, 2)
+            .expect("create rotation pool");
+        let signer_a = pool.signer("rot-ec", ECDSA_P256).expect("bind key A");
+        let sig_a = signer_a.sign(MESSAGE).expect("sign with key A");
+        assert!(verifier_a.verify(MESSAGE, &sig_a).unwrap());
+        assert!(!verifier_b.verify(MESSAGE, &sig_a).unwrap());
+
+        // Swap labels on the token: key A -> "rot-ec-old", key B -> "rot-ec".
+        let relabel = setup.open_rw_session(slot).expect("raw session to relabel");
+        let objs_a = relabel
+            .find_objects(&[Attribute::Label(b"rot-ec".to_vec())])
+            .expect("find key A objects");
+        assert_eq!(objs_a.len(), 2);
+        let objs_b = relabel
+            .find_objects(&[Attribute::Label(b"rot-ec-next".to_vec())])
+            .expect("find key B objects");
+        assert_eq!(objs_b.len(), 2);
+        for h in objs_a {
+            relabel
+                .update_attributes(h, &[Attribute::Label(b"rot-ec-old".to_vec())])
+                .expect("relabel key A");
+        }
+        for h in objs_b {
+            relabel
+                .update_attributes(h, &[Attribute::Label(b"rot-ec".to_vec())])
+                .expect("relabel key B");
+        }
+        drop(relabel);
+
+        // Recreating the signer on the SAME pool must bind key B, not reuse
+        // signer_a's cached handle to key A.
+        let signer_b = pool.signer("rot-ec", ECDSA_P256).expect("bind key B");
+        let sig_b = signer_b.sign(MESSAGE).expect("sign with key B");
+        assert!(verifier_b.verify(MESSAGE, &sig_b).unwrap());
+        assert!(!verifier_a.verify(MESSAGE, &sig_b).unwrap());
+
+        // After failover, signer_a must refuse key B (identity mismatch) while
+        // signer_b recovers and continues signing with key B.
+        close_all_sessions(module, slot);
+        let err = signer_a
+            .sign(MESSAGE)
+            .expect_err("old signer must reject relabelled key B after failover");
+        assert!(
+            matches!(err, kryptering::Error::Key(_)),
+            "expected Error::Key, got: {err}"
+        );
+        let sig_b2 = signer_b.sign(MESSAGE).expect("signer B after failover");
+        assert!(verifier_b.verify(MESSAGE, &sig_b2).unwrap());
+
+        drop((signer_a, signer_b, pool));
+
+        // Clean up temporary rotation keys.
+        let cleanup = setup.open_rw_session(slot).expect("cleanup session");
+        cleanup
+            .login(UserType::User, Some(&AuthPin::from(USER_PIN)))
+            .expect("login for cleanup");
+        for label in ["rot-ec-old", "rot-ec"] {
+            for h in cleanup
+                .find_objects(&[Attribute::Label(label.into())])
+                .expect("find temp keys for cleanup")
+            {
+                cleanup.destroy_object(h).expect("destroy temp key");
+            }
+        }
+        cleanup.logout().expect("logout after cleanup");
+        drop(cleanup);
+    }
+
+    // 1d. PIN rotation while a pool is live must latch AuthFailed after the
+    //     first CKR_PIN_INCORRECT rather than retrying and locking SoftHSM2.
+    {
+        let provider =
+            Pkcs11Provider::new_with_token(module, MAIN_TOKEN, None).expect("select main token");
+        let pool = Pkcs11SessionPool::new(provider, USER_PIN).expect("create pool for PIN test");
+        let ec_signer = pool.signer(EC_KEY, ECDSA_P256).expect("bind EC signer");
+        assert!(ec_signer.sign(MESSAGE).is_ok());
+
+        // Rotate the token PIN externally, then drop all sessions to force recovery.
+        let admin = setup
+            .open_rw_session(slot)
+            .expect("raw session to rotate PIN");
+        admin
+            .set_pin(&AuthPin::from(USER_PIN), &AuthPin::from(ROTATED_USER_PIN))
+            .expect("C_SetPIN to rotated PIN");
+        drop(admin);
+        close_all_sessions(module, slot);
+
+        // SoftHSM2 locks the user PIN after 3 consecutive bad C_Login attempts;
+        // calling sign() 5 times must fail on the latched AuthFailed state after
+        // only 1 bad login, leaving the token unlocked for ROTATED_USER_PIN.
+        for _ in 0..5 {
+            let err = ec_signer
+                .sign(MESSAGE)
+                .expect_err("stale PIN recovery must fail");
+            assert!(
+                err.to_string().contains("C_Login failed"),
+                "expected latched C_Login failure, got: {err}"
+            );
+        }
+        drop((ec_signer, pool));
+
+        // Prove the token was NOT locked by restoring the original PIN.
+        let restore = setup
+            .open_rw_session(slot)
+            .expect("raw session to restore PIN");
+        restore
+            .login(UserType::User, Some(&AuthPin::from(ROTATED_USER_PIN)))
+            .expect("token must remain unlocked after latched stale-PIN failure");
+        restore
+            .set_pin(&AuthPin::from(ROTATED_USER_PIN), &AuthPin::from(USER_PIN))
+            .expect("restore original USER_PIN");
+        restore.logout().expect("logout after PIN restore");
+        drop(restore);
+    }
+
     // 2. Standalone PooledPkcs11Signer::new convenience constructor + failover
     //    covering both token (label + serial) and explicit slot-id selectors.
     let serial = setup

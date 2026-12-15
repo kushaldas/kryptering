@@ -105,7 +105,7 @@ Session failures are classified strictly:
   curves, `MechanismInvalid`, `KeyFunctionNotPermitted`, `DataInvalid`,
   `PinIncorrect`, `SessionCount`) return immediately without reopening.
 
-Recovery runs single-flight via `PoolStatus::{Active, NeedsRecovery, Recovering}`
+Recovery runs single-flight via `PoolStatus::{Active, NeedsRecovery, Recovering, AuthFailed}`
 and a `Condvar`:
 
 1. Dead and idle sessions are always dropped (invoking `C_CloseSession`)
@@ -117,15 +117,28 @@ and a `Condvar`:
    session from the previous epoch has closed before `C_Login` runs.
 3. The recoverer calls `resolve_slot()` and `open_raw_authenticated_session()`,
    then either publishes `Active { generation: target_generation, slot }` (and
-   resets `effective_max_sessions`) or records the error and transitions to
-   `NeedsRecovery`, waking all waiters via `notify_all()`.
+   resets `effective_max_sessions`), latches `AuthFailed` on fatal credential
+   errors (`CKR_PIN_INCORRECT`, `CKR_PIN_LOCKED`, `CKR_PIN_EXPIRED`,
+   `CKR_PIN_INVALID`, `CKR_PIN_LEN_RANGE`, `CKR_USER_PIN_NOT_INITIALIZED`) so
+   later callers cannot lock out the token by retrying a stale PIN, or records
+   a transient error and transitions to `NeedsRecovery`, waking all waiters via
+   `notify_all()`.
 4. RAII guards (`RecoveryGuard`, `SiblingOpenGuard`, `CheckedOutSession`,
    `ClosingSessionsGuard`) ensure panics release `in_flight` /
    `closing_sessions` and exit `Recovering` without deadlocking waiters.
-5. Every `sign()` call tracks `recovered: bool` across all state arms (both
-   `SessionDied` and `NeedsRecovery` / `Recovering`) and caps signing to at
-   most two attempts and one recovery cycle, preventing unbounded retry loops
-   or livelocks against a degraded backend.
+5. Every `sign()` / `signer()` call tracks `recovered: bool` across all state
+   arms (including stale sibling-open handoffs overlapping recovery) and caps
+   operations to at most two attempts and one recovery cycle, preventing
+   unbounded retry loops or livelocks against a degraded backend.
+6. Each `PooledPkcs11Signer` receives a unique binding ID and pins the resolved
+   key's identifying non-sensitive attributes (`CKA_KEY_TYPE`, `CKA_ID`,
+   `CKA_UNIQUE_ID`, `CKA_PUBLIC_KEY_INFO`, `CKA_MODULUS`, `CKA_PUBLIC_EXPONENT`,
+   `CKA_EC_PARAMS`, `CKA_EC_POINT`, `CKA_CHECK_VALUE`, falling back to a unique
+   companion `CKO_PUBLIC_KEY`'s `CKA_EC_POINT` / `CKA_PUBLIC_KEY_INFO` on
+   PKCS#11 v2.40 tokens). Recreating a signer on the same pool always performs
+   a fresh lookup, dropping a signer evicts its cached binding, and sibling or
+   post-failover sessions fail closed with `Error::Key` if the key behind a
+   label changed.
 
 ### Security parity with ADR 0003 and ADR 0004
 
@@ -155,23 +168,27 @@ and a `Condvar`:
 
 ## Verification
 
-- **Deterministic unit tests (`src/pkcs11/pool.rs`)**: 13 mock-backend tests
+- **Deterministic unit tests (`src/pkcs11/pool.rs`)**: 16 mock-backend tests
   verifying slot re-enumeration on failover, fail-closed slot-resolution errors
   and later recovery, terminal error non-retry, strict single-recovery bound
   from `NeedsRecovery` without leaving failed sessions `Active`, recovery
   waiting for drained idle sessions to finish closing after a post-recovery
-  failure, eager key validation discarding dead sessions and recovering after a
-  pre-signer token reset, 16-thread single-flight failover with exactly 1
-  `C_Login`, zero livelock on persistent sign failures, true 4-thread parallel
-  execution outside the pool lock, `CKR_SESSION_COUNT` cap adaptation with
-  atomic mock quota enforcement, panic safety during recovery, and `RvError`
-  classification across `SignInit`, `Sign`, `GetAttributeValue`, and
-  `FindObjects`.
+  failure, eager key binding discarding dead sessions and recovering after a
+  pre-signer token reset, `AuthFailed` latching on fatal PIN errors, bounded
+  stale sibling-open handoff across overlapping failovers, per-signer key
+  identity pinning and signer recreation across key relabelling, 16-thread
+  single-flight failover with exactly 1 `C_Login`, zero livelock on persistent
+  sign failures, true 4-thread parallel execution outside the pool lock,
+  `CKR_SESSION_COUNT` cap adaptation with atomic mock quota enforcement, panic
+  safety during recovery, and `RvError` classification across `SignInit`,
+  `Sign`, `GetAttributeValue`, `FindObjects`, and `Login`.
 - **SoftHSM2 integration tests (`tests/pkcs11_softhsm.rs`)**: multi-key sharing
   on one `Pkcs11SessionPool`, `Debug` PIN non-leakage, ADR 0003 rejection of
   512/1024-bit RSA keys and independent second pools, single-thread recovery
-  after `C_CloseAllSessions` and `C_Logout`, and 5 rounds × 8-thread concurrent
-  failover with 0 failures.
+  after `C_CloseAllSessions` and `C_Logout`, pre-signer recovery, key
+  relabelling / rotation detection and signer recreation, stale-PIN latching
+  without locking SoftHSM2, and 5 rounds × 8-thread concurrent failover with
+  0 failures.
 - **Release SoftHSM2 concurrency benchmark (100 ops/thread, full ADR 0003
   per-use `CKA_MODULUS` validation active)**:
 

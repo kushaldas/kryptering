@@ -170,30 +170,44 @@ impl Pkcs11Provider {
 
     /// Open a raw read-write session on `slot` and authenticate with `pin`,
     /// failing closed on `CKR_USER_ALREADY_LOGGED_IN` per ADR 0003.
+    ///
+    /// Preserves raw `cryptoki` errors via [`SessionOpError`] so pooled
+    /// failover can distinguish fatal credential failures (such as
+    /// `CKR_PIN_INCORRECT` / `CKR_PIN_LOCKED`) from transient transport errors.
     pub(super) fn open_raw_authenticated_session(
         &self,
         slot: Slot,
         pin: &[u8],
-    ) -> Result<cryptoki::session::Session> {
+    ) -> std::result::Result<cryptoki::session::Session, SessionOpError> {
         use cryptoki::error::{Error as CrError, RvError};
-        MODULE_CONTEXTS.check_process()?;
-        crate::backend::ensure_backend()?;
+        MODULE_CONTEXTS
+            .check_process()
+            .map_err(SessionOpError::Other)?;
+        crate::backend::ensure_backend().map_err(SessionOpError::Other)?;
         let raw_pin = cryptoki::types::RawAuthPin::new(Box::new(pin.to_vec()));
-        let session = self
-            .pkcs11
-            .open_rw_session(slot)
-            .map_err(|e| Error::Pkcs11(format!("C_OpenSession failed: {e}")))?;
+        let session =
+            self.pkcs11
+                .open_rw_session(slot)
+                .map_err(|error| SessionOpError::Cryptoki {
+                    context: "C_OpenSession failed",
+                    error,
+                })?;
         match session.login_with_raw(cryptoki::session::UserType::User, &raw_pin) {
             Ok(()) => Ok(session),
             // PKCS#11 does not authenticate the supplied PIN in this case.
             // Raw sessions and external contexts can change login state without
             // notification, so no cached verifier can prove login continuity.
-            Err(CrError::Pkcs11(RvError::UserAlreadyLoggedIn, _)) => Err(Error::Pkcs11(
-                "cannot verify PIN: token already logged in; reuse the authenticated session or \
-                 close all sessions before logging in again"
-                    .into(),
-            )),
-            Err(e) => Err(Error::Pkcs11(format!("C_Login failed: {e}"))),
+            Err(CrError::Pkcs11(RvError::UserAlreadyLoggedIn, _)) => {
+                Err(SessionOpError::Other(Error::Pkcs11(
+                    "cannot verify PIN: token already logged in; reuse the authenticated session \
+                     or close all sessions before logging in again"
+                        .into(),
+                )))
+            }
+            Err(error) => Err(SessionOpError::Cryptoki {
+                context: "C_Login failed",
+                error,
+            }),
         }
     }
 
@@ -239,7 +253,9 @@ impl Pkcs11Provider {
     }
 
     fn open_session_on_slot(&self, pin: &[u8], slot: Slot) -> Result<Pkcs11Session> {
-        let session = self.open_raw_authenticated_session(slot, pin)?;
+        let session = self
+            .open_raw_authenticated_session(slot, pin)
+            .map_err(Error::from)?;
         Ok(Pkcs11Session {
             session: Arc::new(Mutex::new(session)),
             pkcs11: self.pkcs11.clone(),
