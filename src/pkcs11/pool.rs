@@ -79,7 +79,7 @@ struct BoundKey<Id> {
 
 /// Identifying non-sensitive PKCS#11 attributes used to verify that sibling
 /// and post-failover sessions resolve the same underlying key object.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct KeyIdentity {
     key_type: Option<KeyType>,
     cka_id: Option<Vec<u8>>,
@@ -100,6 +100,12 @@ impl KeyIdentity {
             || self.public_key_info.is_some()
             || self.modulus.is_some()
             || self.ec_point.is_some()
+    }
+
+    /// Only ECDSA and EdDSA use companion proofs. RSA keys must expose
+    /// key-specific identity material on the private object itself.
+    fn needs_companion_proof(&self, algorithm: SignatureAlgorithm) -> bool {
+        !self.has_key_specific_material() && super::expected_signature_curve(algorithm).is_some()
     }
 }
 
@@ -307,17 +313,7 @@ fn read_key_identity_raw(
             error,
         })?;
 
-    let mut id = KeyIdentity {
-        key_type: None,
-        cka_id: None,
-        unique_id: None,
-        public_key_info: None,
-        modulus: None,
-        public_exponent: None,
-        ec_params: None,
-        ec_point: None,
-        check_value: None,
-    };
+    let mut id = KeyIdentity::default();
 
     for attr in attrs {
         match attr {
@@ -339,7 +335,7 @@ fn read_key_identity_raw(
     // token, prove the private and public handles actually form a key pair via
     // a fresh domain-separated sign/verify challenge before adopting the
     // public object's key material as this signer's identity.
-    if !id.has_key_specific_material() {
+    if id.needs_companion_proof(key.algorithm) {
         let mut pub_template = vec![
             Attribute::Class(ObjectClass::PUBLIC_KEY),
             Attribute::Label(key.label.as_bytes().to_vec()),
@@ -419,6 +415,9 @@ fn verify_companion_public_key_raw(
     challenge.extend_from_slice(&nonce);
     let sign_data = prepare_sign_data(&key.algorithm, &challenge).map_err(SessionOpError::Other)?;
 
+    // Keep the per-operation RSA checks local to the token calls even if
+    // companion proof eligibility expands beyond ECDSA and EdDSA.
+    validate_rsa_key_raw(session, priv_handle, operation)?;
     let signature = session
         .sign(&mechanism, priv_handle, &sign_data)
         .map_err(|error| SessionOpError::Cryptoki {
@@ -427,6 +426,7 @@ fn verify_companion_public_key_raw(
         })?;
     validate_ecdsa_signature_len(key.algorithm, &signature).map_err(SessionOpError::Other)?;
 
+    validate_rsa_key_raw(session, pub_handle, Operation::Verify(key.algorithm))?;
     match session.verify(&mechanism, pub_handle, &sign_data, &signature) {
         Ok(()) => Ok(()),
         Err(CrError::Pkcs11(RvError::SignatureInvalid | RvError::SignatureLenRange, _)) => {
@@ -2635,6 +2635,23 @@ mod tests {
                 !is_fatal_auth_error(&CrError::Pkcs11(rv, Function::Login)),
                 "{rv:?} must NOT latch AuthFailed"
             );
+        }
+    }
+
+    #[test]
+    fn rsa_without_private_key_identity_never_uses_companion_proof() {
+        let id = KeyIdentity {
+            key_type: Some(KeyType::RSA),
+            cka_id: Some(b"shared-id".to_vec()),
+            public_exponent: Some(vec![1, 0, 1]),
+            ..KeyIdentity::default()
+        };
+        assert!(!id.has_key_specific_material());
+        for algorithm in [
+            SignatureAlgorithm::RsaPkcs1v15(HashAlgorithm::Sha256),
+            SignatureAlgorithm::RsaPss(HashAlgorithm::Sha256),
+        ] {
+            assert!(!id.needs_companion_proof(algorithm), "{algorithm:?}");
         }
     }
 

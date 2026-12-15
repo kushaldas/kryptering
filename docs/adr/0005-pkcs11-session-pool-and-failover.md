@@ -137,8 +137,11 @@ and a `Condvar`:
    PKCS#11 v2.40 tokens where EC/EdDSA private keys omit public/unique
    attributes, a unique companion `CKO_PUBLIC_KEY` is accepted only after a
    fresh random domain-separated `C_Sign` + `C_Verify` challenge proves the
-   private and public objects form a key pair; keys lacking any verifiable
-   key-specific identity material fail closed with `Error::Key`. Recreating a
+   private and public objects form a key pair. Only ECDSA and EdDSA use this
+   fallback. RSA keys must expose key-specific identity material on the private
+   object. The proof helper also enforces the RSA modulus policy before each
+   token operation in case the fallback expands to RSA in the future.
+   Keys without verifiable identity fail closed with `Error::Key`. Recreating a
    signer on the same pool always performs a fresh lookup, dropping a signer
    evicts its cached binding, and sibling or post-failover sessions fail closed
    with `Error::Key` if the key behind a label changed.
@@ -171,8 +174,8 @@ and a `Condvar`:
 
 ## Verification
 
-- **Deterministic unit tests (`src/pkcs11/pool.rs`)**: 17 mock-backend tests
-  verifying slot re-enumeration on failover, fail-closed slot-resolution errors
+- The 18 unit tests in `src/pkcs11/pool.rs` cover exclusion of RSA from
+  companion proofs, slot re-enumeration on failover, fail-closed slot resolution
   and later recovery, terminal error non-retry, strict single-recovery bound
   from `NeedsRecovery` without leaving failed sessions `Active`, recovery
   waiting for drained idle sessions to finish closing after a post-recovery
