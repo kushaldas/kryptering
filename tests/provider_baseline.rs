@@ -563,6 +563,36 @@ fn p384_and_p521_signatures_and_agreement_complete_the_curve_baseline() {
     )
     .unwrap();
     assert_eq!(p521_ab, p521_ba);
+
+    // Cross-check P-521 against standard FIPS 186-5 signing/verification in
+    // `p521::ecdsa` (unpadded 64-byte SHA-512 digest, no 66-byte left-padding
+    // that `ecdsa >= 0.17.1` would right-shift by 7 bits).
+    {
+        use p521::ecdsa::signature::{Signer as _, Verifier as _};
+        let raw_sk = p521::ecdsa::SigningKey::from(&p521_a);
+        let raw_vk = p521::ecdsa::VerifyingKey::from(&raw_sk);
+        let msg = b"P-521 FIPS 186-5 interop check";
+
+        // Provider-signed -> verified by independent `p521::ecdsa::VerifyingKey`.
+        let provider_sig = SoftwareSigner::new(p521_algorithm, p521_a_key.clone())
+            .unwrap()
+            .sign(msg)
+            .unwrap();
+        let parsed = p521::ecdsa::Signature::from_slice(&provider_sig).unwrap();
+        raw_vk
+            .verify(msg, &parsed)
+            .expect("provider P-521 signature must verify under standard p521::ecdsa");
+
+        // Independently signed -> verified by provider with both public and private keys.
+        let ext_sig: p521::ecdsa::Signature = raw_sk.sign(msg);
+        let (r, s) = ext_sig.split_bytes();
+        let mut ext_raw = Vec::with_capacity(132);
+        ext_raw.extend_from_slice(&r);
+        ext_raw.extend_from_slice(&s);
+        assert!(verifier.verify(msg, &ext_raw).unwrap());
+        let priv_verifier = SoftwareVerifier::new(p521_algorithm, p521_a_key).unwrap();
+        assert!(priv_verifier.verify(msg, &ext_raw).unwrap());
+    }
 }
 
 #[test]

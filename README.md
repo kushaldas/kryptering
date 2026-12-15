@@ -1,7 +1,7 @@
 # kryptering
 
 The compile-time cryptographic provider boundary shared by Kryptering,
-`tsp-ltv`, and Bergshamra. Requires Rust 1.88 or later.
+`tsp-ltv`, and Bergshamra. Requires Rust 1.89 or later.
 
 ## Features
 

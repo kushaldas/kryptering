@@ -1,6 +1,6 @@
 [package]
 name = "kryptering"
-version = "0.8.2"
+version = "0.8.3"
 edition = "2021"
 license = "BSD-2-Clause"
 description = "Cryptographic operations library with software (RustCrypto) and HSM (PKCS#11) backends"
@@ -8,10 +8,9 @@ repository = "https://github.com/kushaldas/kryptering"
 homepage = "https://github.com/kushaldas/kryptering"
 keywords = ["cryptography", "pkcs11", "hsm", "rustcrypto", "signing"]
 categories = ["cryptography", "authentication"]
-rust-version = "1.88"
+rust-version = "1.89"
 # MSRV-aware dependency resolution: `cargo update` prefers releases whose
-# `rust-version` fits the floor above (e.g. holds aes at 0.9.2 while 0.9.3
-# requires 1.89) instead of relying on a manual `--precise` pin.
+# `rust-version` fits the floor above instead of relying on manual `--precise` pins.
 resolver = "3"
 
 [features]
@@ -54,7 +53,8 @@ hmac = { version = "0.13", optional = true }
 # pkcs8 0.11 trait family; fixes RUSTSEC-2023-0071 (Marvin).
 rsa = { version = "0.10", features = ["pkcs1v15"], optional = true }
 # Generic ECDSA keys for curves without their own key aliases (Brainpool).
-ecdsa = { version = "0.17", features = ["algorithm", "pkcs8", "der", "std"], optional = true }
+# Require >= 0.17.1 (0.17.0 was yanked; 0.17.1 fixes FIPS 186-5 bits2int).
+ecdsa = { version = "0.17.1", features = ["algorithm", "pkcs8", "der", "std"], optional = true }
 # `elliptic_curve::ecdh` for the Brainpool curves (bp256/bp384 have no
 # `ecdh` feature of their own).
 elliptic-curve = { version = "0.14", default-features = false, features = ["ecdh", "pkcs8", "std"], optional = true }
@@ -62,7 +62,7 @@ elliptic-curve = { version = "0.14", default-features = false, features = ["ecdh
 dsa = { version = "0.7", features = ["hazmat"], optional = true }
 p256 = { version = "0.14", features = ["ecdsa", "ecdh"], optional = true }
 p384 = { version = "0.14", features = ["ecdsa", "ecdh"], optional = true }
-p521 = { version = "0.14", features = ["ecdsa", "ecdh", "pkcs8"], optional = true }
+p521 = { version = "0.14.1", features = ["ecdsa", "ecdh", "pkcs8"], optional = true }
 # secp256k1 for JOSE ES256K and ECDH; Schnorr/BIP-340 is deliberately off.
 k256 = { version = "0.14", default-features = false, features = ["arithmetic", "ecdsa", "ecdh", "pkcs8", "std"], optional = true }
 # Brainpool r1 curves (RFC 5639). 0.14 is the first release line with usable
@@ -88,8 +88,8 @@ signature = { version = "3", features = ["rand_core", "digest"], optional = true
 zeroize = "1.7"
 crypto-bigint = { version = "0.7.12", features = ["alloc", "zeroize"], optional = true }
 crypto-primes = { version = "0.7.2", optional = true }
-aws-lc-rs = { version = "1.19", optional = true }
-rustls = { version = "0.23.48", default-features = false, features = ["std", "tls12"], optional = true }
+aws-lc-rs = { version = "1.20", optional = true }
+rustls = { version = "0.23.49", default-features = false, features = ["std", "tls12"], optional = true }
 
 # Legacy (optional)
 md-5 = { version = "0.11", features = ["oid"], optional = true }
@@ -97,12 +97,12 @@ ripemd = { version = "0.2", features = ["oid"], optional = true }
 des = { version = "0.9", optional = true }
 
 # Post-quantum (optional)
-ml-dsa = { version = "0.1.2", features = ["pkcs8", "rand_core", "zeroize"], optional = true }
+ml-dsa = { version = "0.1.3", features = ["pkcs8", "rand_core", "zeroize"], optional = true }
 slh-dsa = { version = "0.2", features = ["zeroize"], optional = true }
 # `hazmat` is an empty feature that only un-hides encapsulate_deterministic
 # in the docs; we call it with fresh OS entropy because kem 0.3's
 # Encapsulate trait only accepts an infallible CryptoRng (see ADR 0001).
-ml-kem = { version = "0.3.7", features = ["pkcs8", "zeroize", "hazmat"], optional = true }
+ml-kem = { version = "0.3.8", features = ["pkcs8", "zeroize", "hazmat"], optional = true }
 # PKCS#8 / SPKI encode-decode traits for the post-quantum key types.
 pkcs8 = { version = "0.11", features = ["alloc"], optional = true }
 # `getrandom::SysRng` (rand_core 0.10 `TryCryptoRng`) is the single RNG of
@@ -126,7 +126,7 @@ rand_core = "0.10"
 rsa = { version = "0.10", features = ["pkcs1v15"] }
 p256 = { version = "0.14", features = ["ecdsa", "ecdh", "pkcs8"] }
 p384 = { version = "0.14", features = ["ecdsa", "ecdh", "pkcs8"] }
-p521 = { version = "0.14", features = ["ecdsa", "ecdh", "pkcs8"] }
+p521 = { version = "0.14.1", features = ["ecdsa", "ecdh", "pkcs8"] }
 k256 = { version = "0.14", features = ["ecdsa", "ecdh", "pkcs8"] }
 bp256 = { version = "0.14", features = ["arithmetic", "ecdsa", "pkcs8", "sha256"] }
 bp384 = { version = "0.14", features = ["arithmetic", "ecdsa", "pkcs8", "sha384"] }

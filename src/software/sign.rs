@@ -681,9 +681,8 @@ fn ecdsa_sign(
                 private: Some(sk), ..
             },
         ) => {
-            let prehash = digest::pad_prehash(&raw_hash, 32);
             let sig: p256::ecdsa::Signature = sk
-                .sign_prehash(&prehash)
+                .sign_prehash(&raw_hash)
                 .map_err(|e| Error::Crypto(format!("ECDSA P-256 sign: {e}")))?;
             Ok(digest::p256_sig_to_raw(&sig))
         }
@@ -693,9 +692,8 @@ fn ecdsa_sign(
                 private: Some(sk), ..
             },
         ) => {
-            let prehash = digest::pad_prehash(&raw_hash, 48);
             let sig: p384::ecdsa::Signature = sk
-                .sign_prehash(&prehash)
+                .sign_prehash(&raw_hash)
                 .map_err(|e| Error::Crypto(format!("ECDSA P-384 sign: {e}")))?;
             Ok(digest::p384_sig_to_raw(&sig))
         }
@@ -705,9 +703,10 @@ fn ecdsa_sign(
                 private: Some(sk), ..
             },
         ) => {
-            let prehash = digest::pad_prehash(&raw_hash, 66);
+            // Pass the raw unpadded digest: ecdsa >= 0.17.1 implements FIPS 186-5
+            // `bits2int`, which right-shifts any 66-byte input by 7 bits for P-521.
             let sig: p521::ecdsa::Signature = sk
-                .sign_prehash(&prehash)
+                .sign_prehash(&raw_hash)
                 .map_err(|e| Error::Crypto(format!("ECDSA P-521 sign: {e}")))?;
             Ok(digest::p521_sig_to_raw(&sig))
         }
@@ -718,9 +717,8 @@ fn ecdsa_sign(
             },
         ) => {
             // k256 declares NORMALIZE_S, so the emitted `s` is always low-S.
-            let prehash = digest::pad_prehash(&raw_hash, 32);
             let sig: k256::ecdsa::Signature = sk
-                .sign_prehash(&prehash)
+                .sign_prehash(&raw_hash)
                 .map_err(|e| Error::Crypto(format!("ECDSA secp256k1 sign: {e}")))?;
             Ok(digest::k256_sig_to_raw(&sig))
         }
@@ -730,9 +728,8 @@ fn ecdsa_sign(
                 private: Some(sk), ..
             },
         ) => {
-            let prehash = digest::pad_prehash(&raw_hash, 32);
             let sig: ecdsa::Signature<bp256::BrainpoolP256r1> = sk
-                .sign_prehash(&prehash)
+                .sign_prehash(&raw_hash)
                 .map_err(|e| Error::Crypto(format!("ECDSA brainpoolP256r1 sign: {e}")))?;
             Ok(digest::bp256_sig_to_raw(&sig))
         }
@@ -742,9 +739,8 @@ fn ecdsa_sign(
                 private: Some(sk), ..
             },
         ) => {
-            let prehash = digest::pad_prehash(&raw_hash, 48);
             let sig: ecdsa::Signature<bp384::BrainpoolP384r1> = sk
-                .sign_prehash(&prehash)
+                .sign_prehash(&raw_hash)
                 .map_err(|e| Error::Crypto(format!("ECDSA brainpoolP384r1 sign: {e}")))?;
             Ok(digest::bp384_sig_to_raw(&sig))
         }
@@ -770,14 +766,12 @@ fn ecdsa_verify(
                 private: Some(sk), ..
             },
         ) => {
-            let prehash = digest::pad_prehash(&raw_hash, 32);
             let sig = digest::raw_to_p256_sig(sig_bytes)?;
-            Ok(sk.verifying_key().verify_prehash(&prehash, &sig).is_ok())
+            Ok(sk.verifying_key().verify_prehash(&raw_hash, &sig).is_ok())
         }
         (EcCurve::P256, SoftwareKey::EcP256 { public, .. }) => {
-            let prehash = digest::pad_prehash(&raw_hash, 32);
             let sig = digest::raw_to_p256_sig(sig_bytes)?;
-            Ok(public.verify_prehash(&prehash, &sig).is_ok())
+            Ok(public.verify_prehash(&raw_hash, &sig).is_ok())
         }
         (
             EcCurve::P384,
@@ -785,36 +779,31 @@ fn ecdsa_verify(
                 private: Some(sk), ..
             },
         ) => {
-            let prehash = digest::pad_prehash(&raw_hash, 48);
             let sig = digest::raw_to_p384_sig(sig_bytes)?;
-            Ok(sk.verifying_key().verify_prehash(&prehash, &sig).is_ok())
+            Ok(sk.verifying_key().verify_prehash(&raw_hash, &sig).is_ok())
         }
         (EcCurve::P384, SoftwareKey::EcP384 { public, .. }) => {
-            let prehash = digest::pad_prehash(&raw_hash, 48);
             let sig = digest::raw_to_p384_sig(sig_bytes)?;
-            Ok(public.verify_prehash(&prehash, &sig).is_ok())
+            Ok(public.verify_prehash(&raw_hash, &sig).is_ok())
         }
         (EcCurve::Secp256k1, SoftwareKey::EcSecp256k1 { private, public }) => {
-            let prehash = digest::pad_prehash(&raw_hash, 32);
             // ecdsa 0.17 rejects high-S signatures for NORMALIZE_S curves
             // (BIP-62), but AWS-LC, OpenSSL and most tokens emit either
             // form. Normalizing first keeps both providers' verifiers in
             // agreement; the scalar-range checks already ran in `normalize`.
             let sig = digest::raw_to_k256_sig(sig_bytes)?.normalize_s();
             let public = private.as_ref().map_or(*public, |sk| *sk.verifying_key());
-            Ok(public.verify_prehash(&prehash, &sig).is_ok())
+            Ok(public.verify_prehash(&raw_hash, &sig).is_ok())
         }
         (EcCurve::BrainpoolP256r1, SoftwareKey::EcBrainpoolP256r1 { private, public }) => {
-            let prehash = digest::pad_prehash(&raw_hash, 32);
             let sig = digest::raw_to_bp256_sig(sig_bytes)?;
             let public = private.as_ref().map_or(*public, |sk| *sk.verifying_key());
-            Ok(public.verify_prehash(&prehash, &sig).is_ok())
+            Ok(public.verify_prehash(&raw_hash, &sig).is_ok())
         }
         (EcCurve::BrainpoolP384r1, SoftwareKey::EcBrainpoolP384r1 { private, public }) => {
-            let prehash = digest::pad_prehash(&raw_hash, 48);
             let sig = digest::raw_to_bp384_sig(sig_bytes)?;
             let public = private.as_ref().map_or(*public, |sk| *sk.verifying_key());
-            Ok(public.verify_prehash(&prehash, &sig).is_ok())
+            Ok(public.verify_prehash(&raw_hash, &sig).is_ok())
         }
         (
             EcCurve::P521,
@@ -822,15 +811,13 @@ fn ecdsa_verify(
                 private: Some(sk), ..
             },
         ) => {
-            let prehash = digest::pad_prehash(&raw_hash, 66);
             let sig = digest::raw_to_p521_sig(sig_bytes)?;
             let vk = p521::ecdsa::VerifyingKey::from(sk);
-            Ok(vk.verify_prehash(&prehash, &sig).is_ok())
+            Ok(vk.verify_prehash(&raw_hash, &sig).is_ok())
         }
         (EcCurve::P521, SoftwareKey::EcP521 { public, .. }) => {
-            let prehash = digest::pad_prehash(&raw_hash, 66);
             let sig = digest::raw_to_p521_sig(sig_bytes)?;
-            Ok(public.verify_prehash(&prehash, &sig).is_ok())
+            Ok(public.verify_prehash(&raw_hash, &sig).is_ok())
         }
         _ => Err(Error::Key(format!(
             "ECDSA {curve:?} key required for verification"
