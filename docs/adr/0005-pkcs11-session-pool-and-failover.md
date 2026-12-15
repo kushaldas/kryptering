@@ -130,15 +130,18 @@ and a `Condvar`:
    arms (including stale sibling-open handoffs overlapping recovery) and caps
    operations to at most two attempts and one recovery cycle, preventing
    unbounded retry loops or livelocks against a degraded backend.
-6. Each `PooledPkcs11Signer` receives a unique binding ID and pins the resolved
-   key's identifying non-sensitive attributes (`CKA_KEY_TYPE`, `CKA_ID`,
-   `CKA_UNIQUE_ID`, `CKA_PUBLIC_KEY_INFO`, `CKA_MODULUS`, `CKA_PUBLIC_EXPONENT`,
-   `CKA_EC_PARAMS`, `CKA_EC_POINT`, `CKA_CHECK_VALUE`, falling back to a unique
-   companion `CKO_PUBLIC_KEY`'s `CKA_EC_POINT` / `CKA_PUBLIC_KEY_INFO` on
-   PKCS#11 v2.40 tokens). Recreating a signer on the same pool always performs
-   a fresh lookup, dropping a signer evicts its cached binding, and sibling or
-   post-failover sessions fail closed with `Error::Key` if the key behind a
-   label changed.
+6. Each `PooledPkcs11Signer` receives a unique binding ID and pins verifiable
+   key-specific identity material (`CKA_UNIQUE_ID`, `CKA_PUBLIC_KEY_INFO`,
+   `CKA_MODULUS`, or `CKA_EC_POINT` on `CKO_PRIVATE_KEY`, alongside `CKA_KEY_TYPE`,
+   `CKA_ID`, `CKA_PUBLIC_EXPONENT`, `CKA_EC_PARAMS`, and `CKA_CHECK_VALUE`). On
+   PKCS#11 v2.40 tokens where EC/EdDSA private keys omit public/unique
+   attributes, a unique companion `CKO_PUBLIC_KEY` is accepted only after a
+   fresh random domain-separated `C_Sign` + `C_Verify` challenge proves the
+   private and public objects form a key pair; keys lacking any verifiable
+   key-specific identity material fail closed with `Error::Key`. Recreating a
+   signer on the same pool always performs a fresh lookup, dropping a signer
+   evicts its cached binding, and sibling or post-failover sessions fail closed
+   with `Error::Key` if the key behind a label changed.
 
 ### Security parity with ADR 0003 and ADR 0004
 
@@ -168,7 +171,7 @@ and a `Condvar`:
 
 ## Verification
 
-- **Deterministic unit tests (`src/pkcs11/pool.rs`)**: 16 mock-backend tests
+- **Deterministic unit tests (`src/pkcs11/pool.rs`)**: 17 mock-backend tests
   verifying slot re-enumeration on failover, fail-closed slot-resolution errors
   and later recovery, terminal error non-retry, strict single-recovery bound
   from `NeedsRecovery` without leaving failed sessions `Active`, recovery
@@ -176,19 +179,21 @@ and a `Condvar`:
   failure, eager key binding discarding dead sessions and recovering after a
   pre-signer token reset, `AuthFailed` latching on fatal PIN errors, bounded
   stale sibling-open handoff across overlapping failovers, per-signer key
-  identity pinning and signer recreation across key relabelling, 16-thread
-  single-flight failover with exactly 1 `C_Login`, zero livelock on persistent
-  sign failures, true 4-thread parallel execution outside the pool lock,
-  `CKR_SESSION_COUNT` cap adaptation with atomic mock quota enforcement, panic
-  safety during recovery, and `RvError` classification across `SignInit`,
-  `Sign`, `GetAttributeValue`, `FindObjects`, and `Login`.
+  identity pinning and signer recreation across key relabelling, rejection of
+  non-key-specific identity metadata, 16-thread single-flight failover with
+  exactly 1 `C_Login`, zero livelock on persistent sign failures, true 4-thread
+  parallel execution outside the pool lock, `CKR_SESSION_COUNT` cap adaptation
+  with atomic mock quota enforcement, panic safety during recovery, and
+  `RvError` classification across `SignInit`, `Sign`, `GetAttributeValue`,
+  `FindObjects`, and `Login`.
 - **SoftHSM2 integration tests (`tests/pkcs11_softhsm.rs`)**: multi-key sharing
   on one `Pkcs11SessionPool`, `Debug` PIN non-leakage, ADR 0003 rejection of
   512/1024-bit RSA keys and independent second pools, single-thread recovery
-  after `C_CloseAllSessions` and `C_Logout`, pre-signer recovery, key
-  relabelling / rotation detection and signer recreation, stale-PIN latching
-  without locking SoftHSM2, and 5 rounds × 8-thread concurrent failover with
-  0 failures.
+  after `C_CloseAllSessions` and `C_Logout`, pre-signer recovery, full and
+  private-only key relabelling / rotation detection (including sign/verify
+  proof against an unchanged companion public key), rejection of private keys
+  lacking verifiable identity material, stale-PIN latching without locking
+  SoftHSM2, and 5 rounds × 8-thread concurrent failover with 0 failures.
 - **Release SoftHSM2 concurrency benchmark (100 ops/thread, full ADR 0003
   per-use `CKA_MODULUS` validation active)**:
 

@@ -1773,6 +1773,166 @@ fn pooled_signer_failover_and_policy(
         drop(cleanup);
     }
 
+    // 1c-ii. Private-only rotation leaving the companion public key unchanged,
+    //        and private keys without verifiable key-specific identity material.
+    {
+        use cryptoki::object::ObjectClass;
+        use p256::pkcs8::EncodePublicKey;
+
+        let raw = setup
+            .open_rw_session(slot)
+            .expect("raw session for private-only rotation test");
+        raw.login(UserType::User, Some(&AuthPin::from(USER_PIN)))
+            .expect("C_Login for private-only rotation test");
+
+        let make_p256 = |label: &str| {
+            let (pub_h, priv_h) = raw
+                .generate_key_pair(
+                    &Mechanism::EccKeyPairGen,
+                    &[
+                        Attribute::Token(true),
+                        Attribute::Private(false),
+                        Attribute::Label(label.into()),
+                        Attribute::EcParams(P256_EC_PARAMS.to_vec()),
+                        Attribute::Verify(true),
+                    ],
+                    &private_template(label, [Attribute::Sign(true)]),
+                )
+                .expect("C_GenerateKeyPair (private-only test)");
+            let attrs = raw
+                .get_attributes(pub_h, &[AttributeType::EcPoint])
+                .expect("read CKA_EC_POINT");
+            let raw_point = match &attrs[0] {
+                Attribute::EcPoint(b) if b.len() == 67 && b.starts_with(&[0x04, 0x41]) => {
+                    b[2..].to_vec()
+                }
+                Attribute::EcPoint(b) => b.clone(),
+                other => panic!("unexpected CKA_EC_POINT attribute: {other:?}"),
+            };
+            let pk = p256::PublicKey::from_sec1_bytes(&raw_point).expect("P-256 public key");
+            let sw = SoftwareKey::from_spki_der(
+                KeyAlgorithm::Ec(EcCurve::P256),
+                pk.to_public_key_der().unwrap().as_bytes(),
+            )
+            .unwrap();
+            (
+                pub_h,
+                priv_h,
+                SoftwareVerifier::new(ECDSA_P256, sw).unwrap(),
+            )
+        };
+
+        let (_, _, verifier_a) = make_p256("rot-priv-only");
+        let _ = make_p256("rot-priv-only-next");
+        // Create a third EC key pair and delete its public object so the
+        // private key has no verifiable key-specific identity material.
+        let (orphan_pub, _, _) = make_p256("priv-only-no-pub");
+        raw.destroy_object(orphan_pub)
+            .expect("destroy orphan public key");
+        raw.logout().expect("logout after keygen");
+        drop(raw);
+
+        let provider =
+            Pkcs11Provider::new_with_token(module, MAIN_TOKEN, None).expect("select main token");
+        let pool = Pkcs11SessionPool::with_max_sessions(provider, USER_PIN, 2)
+            .expect("create private-only rotation pool");
+
+        // Private key with no unique/public attributes and no companion public
+        // object must be rejected eagerly rather than silently accepting
+        // collisions across sessions.
+        let err = pool
+            .signer("priv-only-no-pub", ECDSA_P256)
+            .expect_err("private key without verifiable identity material must fail closed");
+        assert!(matches!(err, kryptering::Error::Key(_)), "got: {err}");
+        assert!(
+            err.to_string()
+                .contains("no verifiable key-specific identity material"),
+            "got: {err}"
+        );
+
+        let signer_a = pool
+            .signer("rot-priv-only", ECDSA_P256)
+            .expect("bind verified key pair A");
+        let sig_a = signer_a.sign(MESSAGE).expect("sign with key A");
+        assert!(verifier_a.verify(MESSAGE, &sig_a).unwrap());
+
+        // Replace ONLY the private object under "rot-priv-only" while keeping
+        // key A's companion public object unchanged under the same label.
+        let relabel = setup
+            .open_rw_session(slot)
+            .expect("raw session for private-only relabel");
+        let priv_a = relabel
+            .find_objects(&[
+                Attribute::Class(ObjectClass::PRIVATE_KEY),
+                Attribute::Label(b"rot-priv-only".to_vec()),
+            ])
+            .expect("find priv A");
+        assert_eq!(priv_a.len(), 1);
+        let priv_b = relabel
+            .find_objects(&[
+                Attribute::Class(ObjectClass::PRIVATE_KEY),
+                Attribute::Label(b"rot-priv-only-next".to_vec()),
+            ])
+            .expect("find priv B");
+        assert_eq!(priv_b.len(), 1);
+        relabel
+            .update_attributes(
+                priv_a[0],
+                &[Attribute::Label(b"rot-priv-only-old".to_vec())],
+            )
+            .expect("relabel only priv A");
+        relabel
+            .update_attributes(priv_b[0], &[Attribute::Label(b"rot-priv-only".to_vec())])
+            .expect("relabel only priv B");
+        drop(relabel);
+
+        // After failover, signer_a must fail closed because priv_B does not
+        // pass the sign/verify challenge against key A's retained public object.
+        close_all_sessions(module, slot);
+        let err = signer_a
+            .sign(MESSAGE)
+            .expect_err("private-only replacement must fail companion public key proof");
+        assert!(matches!(err, kryptering::Error::Key(_)), "got: {err}");
+        assert!(
+            err.to_string().contains("does not match private key"),
+            "got: {err}"
+        );
+
+        // Creating a new signer against the mismatched (priv_B, pub_A) pair
+        // must also fail closed.
+        let err = pool
+            .signer("rot-priv-only", ECDSA_P256)
+            .expect_err("mismatched companion public key must fail signer creation");
+        assert!(matches!(err, kryptering::Error::Key(_)), "got: {err}");
+        assert!(
+            err.to_string().contains("does not match private key"),
+            "got: {err}"
+        );
+
+        drop((signer_a, pool));
+
+        // Clean up temporary keys.
+        let cleanup = setup.open_rw_session(slot).expect("cleanup session");
+        cleanup
+            .login(UserType::User, Some(&AuthPin::from(USER_PIN)))
+            .expect("login for cleanup");
+        for label in [
+            "rot-priv-only-old",
+            "rot-priv-only",
+            "rot-priv-only-next",
+            "priv-only-no-pub",
+        ] {
+            for h in cleanup
+                .find_objects(&[Attribute::Label(label.into())])
+                .expect("find temp keys for cleanup")
+            {
+                cleanup.destroy_object(h).expect("destroy temp key");
+            }
+        }
+        cleanup.logout().expect("logout after cleanup");
+        drop(cleanup);
+    }
+
     // 1d. PIN rotation while a pool is live must latch AuthFailed after the
     //     first CKR_PIN_INCORRECT rather than retrying and locking SoftHSM2.
     {

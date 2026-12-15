@@ -92,6 +92,17 @@ struct KeyIdentity {
     check_value: Option<Vec<u8>>,
 }
 
+impl KeyIdentity {
+    /// Whether this identity contains key-specific material that uniquely
+    /// identifies the underlying key rather than shared family/curve metadata.
+    fn has_key_specific_material(&self) -> bool {
+        self.unique_id.is_some()
+            || self.public_key_info.is_some()
+            || self.modulus.is_some()
+            || self.ec_point.is_some()
+    }
+}
+
 /// Failure modes when authenticating a session via `C_Login`.
 enum AuthError {
     /// Transient transport/token error: later callers may retry recovery.
@@ -325,13 +336,10 @@ fn read_key_identity_raw(
 
     // PKCS#11 v2.40 EC/EdDSA private keys often omit CKA_EC_POINT and
     // CKA_PUBLIC_KEY_INFO. When a unique companion public key exists on the
-    // token, include its public material so relabelled keys on the same curve
-    // cannot silently diverge across sessions.
-    let has_unique_material = id.unique_id.is_some()
-        || id.public_key_info.is_some()
-        || id.modulus.is_some()
-        || id.ec_point.is_some();
-    if !has_unique_material {
+    // token, prove the private and public handles actually form a key pair via
+    // a fresh domain-separated sign/verify challenge before adopting the
+    // public object's key material as this signer's identity.
+    if !id.has_key_specific_material() {
         let mut pub_template = vec![
             Attribute::Class(ObjectClass::PUBLIC_KEY),
             Attribute::Label(key.label.as_bytes().to_vec()),
@@ -351,26 +359,87 @@ fn read_key_identity_raw(
                     error,
                 })?;
         if pub_objs.len() == 1 {
+            let pub_handle = pub_objs[0];
             let pub_attrs = session
                 .get_attributes(
-                    pub_objs[0],
+                    pub_handle,
                     &[AttributeType::EcPoint, AttributeType::PublicKeyInfo],
                 )
                 .map_err(|error| SessionOpError::Cryptoki {
                     context: "cannot read companion public key attributes",
                     error,
                 })?;
+            let mut pub_ec_point = None;
+            let mut pub_spki = None;
             for attr in pub_attrs {
                 match attr {
-                    Attribute::EcPoint(v) if !v.is_empty() => id.ec_point = Some(v),
-                    Attribute::PublicKeyInfo(v) if !v.is_empty() => id.public_key_info = Some(v),
+                    Attribute::EcPoint(v) if !v.is_empty() => pub_ec_point = Some(v),
+                    Attribute::PublicKeyInfo(v) if !v.is_empty() => pub_spki = Some(v),
                     _ => {}
                 }
+            }
+            if pub_ec_point.is_some() || pub_spki.is_some() {
+                verify_companion_public_key_raw(session, handle, pub_handle, key)?;
+                id.ec_point = pub_ec_point;
+                id.public_key_info = pub_spki;
             }
         }
     }
 
+    if !id.has_key_specific_material() {
+        return Err(SessionOpError::Other(Error::Key(format!(
+            "PKCS#11 private key {:?} exposes no verifiable key-specific identity material \
+             (no CKA_UNIQUE_ID, CKA_PUBLIC_KEY_INFO, CKA_MODULUS, CKA_EC_POINT, or \
+             verified companion public key); use fixed-session Pkcs11Signer if this token \
+             does not expose verifiable key identity",
+            key.label
+        ))));
+    }
+
     Ok(id)
+}
+
+/// Cryptographically prove that `priv_handle` and `pub_handle` form a matching
+/// key pair on `session` using a fresh random domain-separated challenge.
+fn verify_companion_public_key_raw(
+    session: &Session,
+    priv_handle: ObjectHandle,
+    pub_handle: ObjectHandle,
+    key: &KeySpec,
+) -> std::result::Result<(), SessionOpError> {
+    const CHALLENGE_PREFIX: &[u8] = b"kryptering-pkcs11-key-binding-v1:";
+
+    let operation = Operation::Sign(key.algorithm);
+    crate::backend::require_fips_approved(operation).map_err(SessionOpError::Other)?;
+    let mechanism =
+        signature_mechanism(&key.algorithm, operation).map_err(SessionOpError::Other)?;
+    let nonce = crate::backend::random_bytes(32).map_err(SessionOpError::Other)?;
+    let mut challenge = Vec::with_capacity(CHALLENGE_PREFIX.len() + nonce.len());
+    challenge.extend_from_slice(CHALLENGE_PREFIX);
+    challenge.extend_from_slice(&nonce);
+    let sign_data = prepare_sign_data(&key.algorithm, &challenge).map_err(SessionOpError::Other)?;
+
+    let signature = session
+        .sign(&mechanism, priv_handle, &sign_data)
+        .map_err(|error| SessionOpError::Cryptoki {
+            context: "C_Sign failed during companion public key proof",
+            error,
+        })?;
+    validate_ecdsa_signature_len(key.algorithm, &signature).map_err(SessionOpError::Other)?;
+
+    match session.verify(&mechanism, pub_handle, &sign_data, &signature) {
+        Ok(()) => Ok(()),
+        Err(CrError::Pkcs11(RvError::SignatureInvalid | RvError::SignatureLenRange, _)) => {
+            Err(SessionOpError::Other(Error::Key(format!(
+                "companion public key for label {:?} does not match private key",
+                key.label
+            ))))
+        }
+        Err(error) => Err(SessionOpError::Cryptoki {
+            context: "C_Verify failed during companion public key proof",
+            error,
+        }),
+    }
 }
 
 struct CachedSession<S, H> {
@@ -2567,6 +2636,46 @@ mod tests {
                 "{rv:?} must NOT latch AuthFailed"
             );
         }
+    }
+
+    /// Invariant: `KeyIdentity` must contain key-specific material rather than
+    /// shared curve/family metadata alone (`key_type`, `cka_id`, `ec_params`,
+    /// `check_value`).
+    #[test]
+    fn key_identity_requires_key_specific_material() {
+        let base = KeyIdentity {
+            key_type: Some(KeyType::EC),
+            cka_id: Some(b"shared-id".to_vec()),
+            unique_id: None,
+            public_key_info: None,
+            modulus: None,
+            public_exponent: None,
+            ec_params: Some(vec![
+                0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07,
+            ]),
+            ec_point: None,
+            check_value: Some(vec![0xaa, 0xbb, 0xcc]),
+        };
+        assert!(
+            !base.has_key_specific_material(),
+            "shared family/curve/id/kcv attributes alone must not satisfy key identity"
+        );
+
+        let mut with_unique = base.clone();
+        with_unique.unique_id = Some(b"uid-1".to_vec());
+        assert!(with_unique.has_key_specific_material());
+
+        let mut with_spki = base.clone();
+        with_spki.public_key_info = Some(vec![0x30, 0x59]);
+        assert!(with_spki.has_key_specific_material());
+
+        let mut with_modulus = base.clone();
+        with_modulus.modulus = Some(vec![0x80; 256]);
+        assert!(with_modulus.has_key_specific_material());
+
+        let mut with_point = base;
+        with_point.ec_point = Some(vec![0x04; 65]);
+        assert!(with_point.has_key_specific_material());
     }
 
     /// Invariant: `max_sessions == 0` is rejected at construction.
